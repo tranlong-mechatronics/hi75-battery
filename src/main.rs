@@ -473,7 +473,7 @@ fn main() {
                                     unsafe {
                                         PostThreadMessageW(main_thread_id, WM_UPDATE_BATTERY, 0, 0);
                                     }
-                                    let _ = rx_refresh.recv_timeout(Duration::from_secs(crate::icon::get_poll_interval_sec() as u64));
+                                    let _ = rx_refresh.recv_timeout(Duration::from_secs(30));
                                     continue;
                                 }
                             }
@@ -498,7 +498,7 @@ fn main() {
             }
 
             // Polling chu kỳ 30 giây hoặc thức dậy ngay nếu người dùng ấn Làm mới
-            let _ = rx_refresh.recv_timeout(Duration::from_secs(crate::icon::get_poll_interval_sec() as u64));
+            let _ = rx_refresh.recv_timeout(Duration::from_secs(30));
         }
     });
 

@@ -1,9 +1,5 @@
 use crate::hid::ConnectionKind;
-use crate::icon::{
-    get_font_db, get_glass_mode, get_poll_interval_sec, get_theme_mode, is_light_theme,
-    set_glass_mode, set_poll_interval_sec, set_theme_mode, GlassMode, ThemeMode,
-};
-use crate::kuromi::{blit_kuromi_bgra, KuromiMood};
+use crate::icon::{get_font_db, get_theme_mode, is_light_theme, set_theme_mode, ThemeMode};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{Options, Tree};
 use std::mem::{size_of, zeroed};
@@ -17,44 +13,30 @@ use winapi::um::wingdi::{
 };
 use winapi::um::winuser::{
     CloseClipboard, CreateWindowExW, DefWindowProcW, EmptyClipboard, GetDC, GetDpiForWindow,
-    GetMonitorInfoW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW,
+    GetMonitorInfoW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, LoadCursorW,
     MonitorFromWindow, OpenClipboard, PostThreadMessageW, RegisterClassExW, ReleaseDC,
-    SetClipboardData, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SetClipboardData, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TrackMouseEvent, UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TME_LEAVE, TRACKMOUSEEVENT, ULW_ALPHA, VK_ESCAPE,
     WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_NCCREATE,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-
-const TIMER_ANIM_ID: usize = 2;
 
 const FLYOUT_W: f32 = 316.0;
 const FLYOUT_H: f32 = 404.0;
-const SETTINGS_W: f32 = 360.0;
-const SETTINGS_H: f32 = 416.0;
-const CONFIRM_W: f32 = 320.0;
-const CONFIRM_H: f32 = 196.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FlyoutAction {
     ThemeAuto,
     ThemeLight,
     ThemeDark,
-    GlassFrosted,
-    GlassSolid,
-    Poll5,
-    Poll15,
-    Poll30,
-    OpenSettings,
-    OpenLogDir,
     ToggleKuromi,
     ToggleAutostart,
     Refresh,
     CheckUpdate,
     Debug,
     Quit,
-    ConfirmQuit,
     Back,
     CopyLog,
     OpenUrl,
@@ -63,8 +45,6 @@ pub enum FlyoutAction {
 #[derive(Clone)]
 pub enum FlyoutView {
     Main,
-    Settings,
-    ConfirmQuit,
     Diagnostics {
         lines: Vec<String>,
         raw_log: String,
@@ -98,8 +78,7 @@ struct HitRect {
     action: FlyoutAction,
 }
 
-const MAIN_HITS: [HitRect; 10] = [
-    HitRect { x: 274.0, y: 18.0, w: 26.0, h: 24.0, action: FlyoutAction::OpenSettings },
+const MAIN_HITS: [HitRect; 9] = [
     HitRect { x: 108.0, y: 230.0, w: 64.0, h: 26.0, action: FlyoutAction::ThemeAuto },
     HitRect { x: 172.0, y: 230.0, w: 64.0, h: 26.0, action: FlyoutAction::ThemeLight },
     HitRect { x: 236.0, y: 230.0, w: 64.0, h: 26.0, action: FlyoutAction::ThemeDark },
@@ -109,28 +88,6 @@ const MAIN_HITS: [HitRect; 10] = [
     HitRect { x: 162.0, y: 314.0, w: 138.0, h: 32.0, action: FlyoutAction::CheckUpdate },
     HitRect { x: 16.0, y: 354.0, w: 138.0, h: 32.0, action: FlyoutAction::Debug },
     HitRect { x: 162.0, y: 354.0, w: 138.0, h: 32.0, action: FlyoutAction::Quit },
-];
-
-const SETTINGS_HITS: [HitRect; 14] = [
-    HitRect { x: 316.0, y: 18.0, w: 26.0, h: 24.0, action: FlyoutAction::Back },
-    HitRect { x: 138.0, y: 66.0, w: 68.0, h: 26.0, action: FlyoutAction::ThemeAuto },
-    HitRect { x: 206.0, y: 66.0, w: 68.0, h: 26.0, action: FlyoutAction::ThemeLight },
-    HitRect { x: 274.0, y: 66.0, w: 68.0, h: 26.0, action: FlyoutAction::ThemeDark },
-    HitRect { x: 138.0, y: 106.0, w: 102.0, h: 26.0, action: FlyoutAction::GlassFrosted },
-    HitRect { x: 240.0, y: 106.0, w: 102.0, h: 26.0, action: FlyoutAction::GlassSolid },
-    HitRect { x: 138.0, y: 146.0, w: 68.0, h: 26.0, action: FlyoutAction::Poll5 },
-    HitRect { x: 206.0, y: 146.0, w: 68.0, h: 26.0, action: FlyoutAction::Poll15 },
-    HitRect { x: 274.0, y: 146.0, w: 68.0, h: 26.0, action: FlyoutAction::Poll30 },
-    HitRect { x: 18.0, y: 190.0, w: 324.0, h: 38.0, action: FlyoutAction::ToggleKuromi },
-    HitRect { x: 18.0, y: 236.0, w: 324.0, h: 38.0, action: FlyoutAction::ToggleAutostart },
-    HitRect { x: 18.0, y: 288.0, w: 158.0, h: 32.0, action: FlyoutAction::OpenLogDir },
-    HitRect { x: 184.0, y: 288.0, w: 158.0, h: 32.0, action: FlyoutAction::Debug },
-    HitRect { x: 18.0, y: 364.0, w: 324.0, h: 34.0, action: FlyoutAction::Back },
-];
-
-const CONFIRM_HITS: [HitRect; 2] = [
-    HitRect { x: 18.0, y: 144.0, w: 138.0, h: 34.0, action: FlyoutAction::Back },
-    HitRect { x: 164.0, y: 144.0, w: 138.0, h: 34.0, action: FlyoutAction::ConfirmQuit },
 ];
 
 const SUB_HITS_TWO: [HitRect; 2] = [
@@ -147,74 +104,6 @@ const SUB_HITS_BACK_ONLY: [HitRect; 1] = [
     HitRect { x: 16.0, y: 354.0, w: 284.0, h: 32.0, action: FlyoutAction::Back },
 ];
 
-#[derive(Clone, Copy)]
-struct SpringVal {
-    pos: f32,
-    vel: f32,
-    target: f32,
-}
-
-impl SpringVal {
-    fn new(v: f32) -> Self {
-        Self { pos: v, vel: 0.0, target: v }
-    }
-
-    fn step(&mut self, stiffness: f32, damping: f32, dt: f32) -> bool {
-        let disp = self.pos - self.target;
-        if disp.abs() < 0.002 && self.vel.abs() < 0.002 {
-            self.pos = self.target;
-            self.vel = 0.0;
-            return false;
-        }
-        let accel = -stiffness * disp - damping * self.vel;
-        self.vel += accel * dt;
-        self.pos += self.vel * dt;
-        true
-    }
-}
-
-struct AnimState {
-    seg_pos: SpringVal,
-    glass_pos: SpringVal,
-    poll_pos: SpringVal,
-    kuromi_pos: SpringVal,
-    autostart_pos: SpringVal,
-    bar_pct: SpringVal,
-    open_alpha: f32,
-    refresh_ticks: u16,
-    frame_tick: u32,
-}
-
-impl AnimState {
-    fn new(snap: &FlyoutSnapshot) -> Self {
-        let seg = match get_theme_mode() {
-            ThemeMode::Auto => 0.0,
-            ThemeMode::Light => 1.0,
-            ThemeMode::Dark => 2.0,
-        };
-        let glass = match get_glass_mode() {
-            GlassMode::Frosted => 0.0,
-            GlassMode::Solid => 1.0,
-        };
-        let poll = match get_poll_interval_sec() {
-            5 => 0.0,
-            30 => 2.0,
-            _ => 1.0,
-        };
-        Self {
-            seg_pos: SpringVal::new(seg),
-            glass_pos: SpringVal::new(glass),
-            poll_pos: SpringVal::new(poll),
-            kuromi_pos: SpringVal::new(if snap.show_kuromi { 1.0 } else { 0.0 }),
-            autostart_pos: SpringVal::new(if snap.autostart { 1.0 } else { 0.0 }),
-            bar_pct: SpringVal::new(snap.battery.unwrap_or(0) as f32),
-            open_alpha: 1.0,
-            refresh_ticks: 0,
-            frame_tick: 0,
-        }
-    }
-}
-
 struct FlyoutState {
     hwnd: HWND,
     main_thread_id: u32,
@@ -226,7 +115,6 @@ struct FlyoutState {
     scale: f32,
     width_px: i32,
     height_px: i32,
-    anim: AnimState,
     on_toggle_kuromi: Option<Box<dyn FnMut()>>,
 }
 
@@ -273,141 +161,6 @@ fn copy_to_clipboard(text: &str) -> bool {
     }
 }
 
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: u32,
-    accent_flags: u32,
-    gradient_color: u32,
-    animation_id: u32,
-}
-
-#[repr(C)]
-struct WindowCompositionAttribData {
-    attrib: u32,
-    pv_data: *mut winapi::ctypes::c_void,
-    cb_data: usize,
-}
-
-unsafe fn apply_backdrop_blur(hwnd: HWND, light: bool, frosted: bool) {
-    unsafe {
-        if let Some(user32) =
-            Some(winapi::um::libloaderapi::GetModuleHandleW(to_wide("user32.dll").as_ptr()))
-                .filter(|h| !h.is_null())
-        {
-            let proc = winapi::um::libloaderapi::GetProcAddress(
-                user32,
-                b"SetWindowCompositionAttribute\0".as_ptr() as *const i8,
-            );
-            if !proc.is_null() {
-                type SetWcaFn =
-                    unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
-                let set_wca: SetWcaFn = std::mem::transmute(proc);
-                let mut policy = if frosted {
-                    // ABGR format: minimal alpha tint so Windows Acrylic blurs behind the layered SVG
-                    let grad = if light { 0x01F5F3F3 } else { 0x010D0D0D };
-                    AccentPolicy {
-                        accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
-                        accent_flags: 2,
-                        gradient_color: grad,
-                        animation_id: 0,
-                    }
-                } else {
-                    AccentPolicy {
-                        accent_state: 0, // ACCENT_DISABLED
-                        accent_flags: 0,
-                        gradient_color: 0,
-                        animation_id: 0,
-                    }
-                };
-                let mut data = WindowCompositionAttribData {
-                    attrib: 19, // WCA_ACCENT_POLICY
-                    pv_data: &mut policy as *mut AccentPolicy as *mut _,
-                    cb_data: size_of::<AccentPolicy>(),
-                };
-                set_wca(hwnd, &mut data);
-            }
-        }
-
-        let dwmapi = winapi::um::libloaderapi::LoadLibraryW(to_wide("dwmapi.dll").as_ptr());
-        if !dwmapi.is_null() {
-            let proc = winapi::um::libloaderapi::GetProcAddress(
-                dwmapi,
-                b"DwmSetWindowAttribute\0".as_ptr() as *const i8,
-            );
-            if !proc.is_null() {
-                type DwmSetAttrFn = unsafe extern "system" fn(
-                    HWND,
-                    u32,
-                    *const winapi::ctypes::c_void,
-                    u32,
-                ) -> i32;
-                let dwm_set: DwmSetAttrFn = std::mem::transmute(proc);
-                let corner_pref: u32 = 2; // DWMWCP_ROUND
-                dwm_set(hwnd, 33, &corner_pref as *const u32 as *const _, 4);
-            }
-            winapi::um::libloaderapi::FreeLibrary(dwmapi);
-        }
-    }
-}
-
-fn view_logical_size(view: &FlyoutView) -> (f32, f32) {
-    match view {
-        FlyoutView::Settings => (SETTINGS_W, SETTINGS_H),
-        FlyoutView::ConfirmQuit => (CONFIRM_W, CONFIRM_H),
-        _ => (FLYOUT_W, FLYOUT_H),
-    }
-}
-
-unsafe fn reposition_for_view(state: &mut FlyoutState) {
-    unsafe {
-        let scale = state.scale.max(1.0);
-        let (lw, lh) = view_logical_size(&state.view);
-        state.width_px = (lw * scale).round() as i32;
-        state.height_px = (lh * scale).round() as i32;
-
-        let mon = MonitorFromWindow(state.widget_hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut mi: MONITORINFO = zeroed();
-        mi.cbSize = size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(mon, &mut mi);
-
-        let (x, y) = match state.view {
-            FlyoutView::Settings | FlyoutView::ConfirmQuit => {
-                let cx = (mi.rcWork.left + mi.rcWork.right) / 2;
-                let cy = (mi.rcWork.top + mi.rcWork.bottom) / 2;
-                (cx - state.width_px / 2, cy - state.height_px / 2)
-            }
-            _ => {
-                let mut w_rc: RECT = zeroed();
-                GetWindowRect(state.widget_hwnd, &mut w_rc);
-                let margin = (8.0 * scale).round() as i32;
-                let center_x = (w_rc.left + w_rc.right) / 2;
-                let mut x = center_x - state.width_px / 2;
-                if x + state.width_px > mi.rcWork.right - margin {
-                    x = mi.rcWork.right - margin - state.width_px;
-                }
-                if x < mi.rcWork.left + margin {
-                    x = mi.rcWork.left + margin;
-                }
-                let mut y = w_rc.top - state.height_px - margin;
-                if y < mi.rcWork.top + margin {
-                    y = w_rc.bottom + margin;
-                }
-                (x, y)
-            }
-        };
-
-        SetWindowPos(
-            state.hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            state.width_px,
-            state.height_px,
-            SWP_SHOWWINDOW,
-        );
-    }
-}
-
 pub fn create_flyout(
     main_thread_id: u32,
     widget_hwnd: HWND,
@@ -433,7 +186,6 @@ pub fn create_flyout(
         };
         RegisterClassExW(&wc);
 
-        let anim = AnimState::new(&snapshot);
         let state = Box::new(FlyoutState {
             hwnd: null_mut(),
             main_thread_id,
@@ -445,7 +197,6 @@ pub fn create_flyout(
             scale: 1.0,
             width_px: FLYOUT_W as i32,
             height_px: FLYOUT_H as i32,
-            anim,
             on_toggle_kuromi: Some(on_toggle_kuromi),
         });
         let state_ptr = Box::into_raw(state);
@@ -484,9 +235,6 @@ pub unsafe fn update_flyout_snapshot(flyout_hwnd: HWND, snapshot: FlyoutSnapshot
         }
         let state = &mut *ptr;
         state.snapshot = snapshot;
-        state.anim.kuromi_pos.target = if state.snapshot.show_kuromi { 1.0 } else { 0.0 };
-        state.anim.autostart_pos.target = if state.snapshot.autostart { 1.0 } else { 0.0 };
-        state.anim.bar_pct.target = state.snapshot.battery.unwrap_or(0) as f32;
         if IsWindowVisible(flyout_hwnd) != 0 && matches!(state.view, FlyoutView::Main) {
             render_flyout(state);
         }
@@ -506,7 +254,6 @@ pub unsafe fn set_flyout_view(flyout_hwnd: HWND, view: FlyoutView) {
         state.view = view;
         state.hovered = None;
         if IsWindowVisible(flyout_hwnd) != 0 {
-            reposition_for_view(state);
             render_flyout(state);
         }
     }
@@ -527,41 +274,47 @@ pub unsafe fn toggle_flyout(flyout_hwnd: HWND, widget_hwnd: HWND, snapshot: Flyo
         state.hovered = None;
 
         if IsWindowVisible(flyout_hwnd) != 0 {
-            KillTimer(flyout_hwnd, TIMER_ANIM_ID);
             ShowWindow(flyout_hwnd, SW_HIDE);
             return;
         }
 
-        state.anim.seg_pos.target = match get_theme_mode() {
-            ThemeMode::Auto => 0.0,
-            ThemeMode::Light => 1.0,
-            ThemeMode::Dark => 2.0,
-        };
-        state.anim.glass_pos.target = match get_glass_mode() {
-            GlassMode::Frosted => 0.0,
-            GlassMode::Solid => 1.0,
-        };
-        state.anim.poll_pos.target = match get_poll_interval_sec() {
-            5 => 0.0,
-            30 => 2.0,
-            _ => 1.0,
-        };
-        state.anim.kuromi_pos.target = if state.snapshot.show_kuromi { 1.0 } else { 0.0 };
-        state.anim.autostart_pos.target = if state.snapshot.autostart { 1.0 } else { 0.0 };
-        state.anim.bar_pct = SpringVal::new(state.snapshot.battery.unwrap_or(0) as f32);
-        state.anim.open_alpha = 0.08;
-        SetTimer(flyout_hwnd, TIMER_ANIM_ID, 16, None);
-
         let dpi = GetDpiForWindow(widget_hwnd);
         let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
         state.scale = scale;
-        reposition_for_view(state);
-        apply_backdrop_blur(
-            flyout_hwnd,
-            is_light_theme(),
-            get_glass_mode() == GlassMode::Frosted,
-        );
+        state.width_px = (FLYOUT_W * scale).round() as i32;
+        state.height_px = (FLYOUT_H * scale).round() as i32;
+
+        let mut w_rc: RECT = zeroed();
+        GetWindowRect(widget_hwnd, &mut w_rc);
+        let mon = MonitorFromWindow(widget_hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(mon, &mut mi);
+
+        let margin = (8.0 * scale).round() as i32;
+        let center_x = (w_rc.left + w_rc.right) / 2;
+        let mut x = center_x - state.width_px / 2;
+        if x + state.width_px > mi.rcWork.right - margin {
+            x = mi.rcWork.right - margin - state.width_px;
+        }
+        if x < mi.rcWork.left + margin {
+            x = mi.rcWork.left + margin;
+        }
+        let mut y = w_rc.top - state.height_px - margin;
+        if y < mi.rcWork.top + margin {
+            y = w_rc.bottom + margin;
+        }
+
         render_flyout(state);
+        SetWindowPos(
+            flyout_hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            state.width_px,
+            state.height_px,
+            SWP_SHOWWINDOW,
+        );
         ShowWindow(flyout_hwnd, SW_SHOW);
         SetForegroundWindow(flyout_hwnd);
     }
@@ -571,7 +324,7 @@ unsafe fn render_flyout(state: &FlyoutState) {
     let scale = state.scale.max(1.0);
     let width_px = state.width_px.max(1) as u32;
     let height_px = state.height_px.max(1) as u32;
-    let svg = build_flyout_svg(&state.snapshot, &state.view, state.hovered, &state.anim);
+    let svg = build_flyout_svg(&state.snapshot, &state.view, state.hovered);
 
     let mut opt = Options::default();
     opt.fontdb = get_font_db();
@@ -595,30 +348,6 @@ unsafe fn render_flyout(state: &FlyoutState) {
         bgra.push(px.green());
         bgra.push(px.red());
         bgra.push(px.alpha());
-    }
-
-    if let FlyoutView::Notice { title, is_error, .. } = &state.view {
-        let mood = if *is_error {
-            KuromiMood::LowBattery
-        } else if title.contains("Kiểm tra") || title.contains("Chẩn đoán") {
-            KuromiMood::Love
-        } else {
-            KuromiMood::Happy
-        };
-        let sprite_px = (74.0 * scale).round() as u32;
-        let dst_x = ((FLYOUT_W / 2.0 - 37.0) * scale).round() as i32;
-        let dst_y = (80.0 * scale).round() as i32;
-        let frame_idx = (state.anim.frame_tick / 14) as usize;
-        blit_kuromi_bgra(
-            &mut bgra,
-            width_px,
-            height_px,
-            dst_x,
-            dst_y,
-            sprite_px,
-            mood,
-            frame_idx,
-        );
     }
 
     unsafe {
@@ -645,7 +374,7 @@ unsafe fn render_flyout(state: &FlyoutState) {
             let mut blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER,
                 BlendFlags: 0,
-                SourceConstantAlpha: (state.anim.open_alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+                SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA,
             };
             UpdateLayeredWindow(
@@ -671,13 +400,9 @@ fn build_flyout_svg(
     s: &FlyoutSnapshot,
     view: &FlyoutView,
     hovered: Option<FlyoutAction>,
-    anim: &AnimState,
 ) -> String {
     let light = is_light_theme();
     let theme_mode = get_theme_mode();
-    let frosted = get_glass_mode() == GlassMode::Frosted;
-    let poll_sec = get_poll_interval_sec();
-    let (win_w, win_h) = view_logical_size(view);
 
     // Zeron Design System tokens (from apps/zgx/ui/ds/themes/zeron-dark.json & zeron-light.json)
     let (
@@ -699,14 +424,9 @@ fn build_flyout_svg(
         seg_ring,
         well_bg,
     ) = if light {
-        let (bt, bb) = if frosted {
-            ("rgba(252,252,253,0.78)", "rgba(243,243,245,0.76)")
-        } else {
-            ("rgba(251,251,252,0.99)", "rgba(246,246,247,0.99)")
-        };
         (
-            bt,
-            bb,
+            "rgba(252,252,253,0.96)", // surface.overlay
+            "rgba(243,243,245,0.96)", // glass.tint
             "rgba(0,0,0,0.14)",       // border
             "rgba(255,255,255,0.78)", // surface.raised
             "rgba(0,0,0,0.09)",       // border.subtle
@@ -724,14 +444,9 @@ fn build_flyout_svg(
             "rgba(0,0,0,0.07)",       // well
         )
     } else {
-        let (bt, bb) = if frosted {
-            ("rgba(27,27,30,0.76)", "rgba(13,13,13,0.78)")
-        } else {
-            ("rgba(28,28,31,0.99)", "rgba(22,22,25,0.99)")
-        };
         (
-            bt,
-            bb,
+            "rgba(27,27,30,0.94)",    // surface.overlay
+            "rgba(13,13,13,0.96)",    // glass.tint
             "rgba(255,255,255,0.10)", // border
             "rgba(255,255,255,0.06)", // surface.raised
             "rgba(255,255,255,0.05)", // border.subtle
@@ -864,7 +579,7 @@ fn build_flyout_svg(
                 }
             };
             let bar_fill_w = match s.battery {
-                Some(_) => (260.0 * (anim.bar_pct.pos.clamp(0.0, 100.0) / 100.0)).max(8.0),
+                Some(p) => (260.0 * (p.min(100) as f32 / 100.0)).max(8.0),
                 None => 0.0,
             };
             let spark_svg = if s.history.len() >= 2 {
@@ -897,13 +612,13 @@ fn build_flyout_svg(
                 format!("{} mẫu gần nhất", s.history.len())
             };
 
-            // Zeron Segmented Control with Spring physics (ds/segmented.luau: h=26, track radius.md=6, inset=2, thumb radius.sm=4)
+            // Zeron Segmented Control (ds/segmented.luau: h=26, track radius.md=6, inset=2, thumb radius.sm=4)
             let seg_idx = match theme_mode {
                 ThemeMode::Auto => 0,
                 ThemeMode::Light => 1,
                 ThemeMode::Dark => 2,
             };
-            let thumb_x = 108.0 + 2.0 + anim.seg_pos.pos.clamp(0.0, 2.0) * 64.0;
+            let thumb_x = 108.0 + 2.0 + (seg_idx as f32) * 64.0;
             let seg_label = |idx: usize, action: FlyoutAction, text: &str| -> String {
                 let cx = 108.0 + (idx as f32) * 64.0 + 32.0;
                 let chosen = seg_idx == idx;
@@ -934,12 +649,11 @@ fn build_flyout_svg(
                 s2 = seg_label(2, FlyoutAction::ThemeDark, "Tối"),
             );
 
-            // Zeron Switch with Spring physics (ds/switch.luau: 34x20 track, 14px knob, 3px inset)
-            let render_toggle = |hr: &HitRect, label: &str, on: bool, pos: f32| -> String {
+            // Zeron Switch (ds/switch.luau: 40x24 track scaled compactly to 34x20 with 14px knob, 3px inset)
+            let render_toggle = |hr: &HitRect, label: &str, on: bool| -> String {
                 let bg = if hovered == Some(hr.action) { btn_hover } else { btn_bg };
                 let sw_bg = if on { sw_on } else { sw_track };
-                let t = pos.clamp(0.0, 1.0);
-                let knob_x = (hr.x + hr.w - 33.0) + t * 14.0;
+                let knob_x = if on { hr.x + hr.w - 19.0 } else { hr.x + hr.w - 33.0 };
                 format!(
                     r##"<rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="8" fill="{bg}" stroke="{cb}" stroke-width="1" />
                        <text x="{tx:.1}" y="{ty:.1}" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.5" font-weight="500" fill="{tp}">{label}</text>
@@ -961,23 +675,6 @@ fn build_flyout_svg(
                     kx = knob_x,
                     ky = hr.y + 18.0,
                 )
-            };
-
-            let refresh_label = if anim.refresh_ticks > 15 {
-                "Đang làm mới..."
-            } else if anim.refresh_ticks > 0 {
-                "Đã làm mới ✓"
-            } else {
-                "Làm mới"
-            };
-            let refresh_spinner = if anim.refresh_ticks > 15 {
-                let angle = ((45 - anim.refresh_ticks) as f32 * 24.0) % 360.0;
-                format!(
-                    r##"<g transform="translate(34, 330) rotate({:.1})"><circle cx="0" cy="0" r="5" fill="none" stroke="{}" stroke-width="1.6" stroke-dasharray="18 14" stroke-linecap="round" /></g>"##,
-                    angle, accent
-                )
-            } else {
-                String::new()
             };
 
             format!(
@@ -1011,166 +708,12 @@ fn build_flyout_svg(
                 hist_caption = xml_escape(&hist_caption),
                 spark_svg = spark_svg,
                 theme_row = theme_row,
-                t0 = render_toggle(&MAIN_HITS[4], "Hiện Kuromi", s.show_kuromi, anim.kuromi_pos.pos),
-                t1 = render_toggle(&MAIN_HITS[5], "Khởi động", s.autostart, anim.autostart_pos.pos),
-                b0 = format!("{}{}", render_btn(&MAIN_HITS[6], refresh_label, false), refresh_spinner),
-                b1 = render_btn(&MAIN_HITS[7], &format!("Cập nhật (v{})", crate::updater::APP_VERSION), false),
-                b2 = render_btn(&MAIN_HITS[8], "Chẩn đoán & Log", false),
-                b3 = render_btn(&MAIN_HITS[9], "Thoát", true),
-            )
-        }
-        FlyoutView::Settings => {
-            let close_bg = if hovered == Some(FlyoutAction::Back) { btn_hover } else { btn_bg };
-            let render_seg3 = |y: f32,
-                               title: &str,
-                               pos: f32,
-                               opts: [(&str, FlyoutAction, bool); 3]|
-             -> String {
-                let tx = 138.0 + 2.0 + pos.clamp(0.0, 2.0) * 68.0;
-                let mut labels = String::new();
-                for (i, (lbl, act, active)) in opts.iter().enumerate() {
-                    let cx = 138.0 + (i as f32) * 68.0 + 34.0;
-                    let col = if *active || hovered == Some(*act) { text_pri } else { text_sec };
-                    let wt = if *active { "600" } else { "500" };
-                    labels.push_str(&format!(
-                        r##"<text x="{cx:.1}" y="{ly:.1}" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11" font-weight="{wt}" fill="{col}">{lbl}</text>"##,
-                        cx = cx,
-                        ly = y + 17.0,
-                        wt = wt,
-                        col = col,
-                        lbl = xml_escape(lbl),
-                    ));
-                }
-                format!(
-                    r##"<text x="18" y="{ly:.1}" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="12" font-weight="500" fill="{text_pri}">{title}</text>
-                    <rect x="138" y="{y:.1}" width="204" height="26" rx="6" fill="{seg_track}" stroke="{card_border}" stroke-width="1" />
-                    <rect x="{tx:.1}" y="{ty:.1}" width="64" height="22" rx="4" fill="{seg_thumb}" stroke="{seg_ring}" stroke-width="1" />
-                    {labels}"##,
-                    ly = y + 17.0,
-                    text_pri = text_pri,
-                    title = xml_escape(title),
-                    y = y,
-                    seg_track = seg_track,
-                    card_border = card_border,
-                    tx = tx,
-                    ty = y + 2.0,
-                    seg_thumb = seg_thumb,
-                    seg_ring = seg_ring,
-                    labels = labels,
-                )
-            };
-            let glass_tx = 138.0 + 2.0 + anim.glass_pos.pos.clamp(0.0, 1.0) * 102.0;
-            let glass_row = format!(
-                r##"<text x="18" y="123" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="12" font-weight="500" fill="{text_pri}">Chất liệu kính</text>
-                <rect x="138" y="106" width="204" height="26" rx="6" fill="{seg_track}" stroke="{card_border}" stroke-width="1" />
-                <rect x="{glass_tx:.1}" y="108" width="98" height="22" rx="4" fill="{seg_thumb}" stroke="{seg_ring}" stroke-width="1" />
-                <text x="189" y="123" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11" font-weight="{w0}" fill="{c0}">Kính mờ</text>
-                <text x="291" y="123" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11" font-weight="{w1}" fill="{c1}">Đặc</text>"##,
-                text_pri = text_pri,
-                seg_track = seg_track,
-                card_border = card_border,
-                glass_tx = glass_tx,
-                seg_thumb = seg_thumb,
-                seg_ring = seg_ring,
-                w0 = if frosted { "600" } else { "500" },
-                c0 = if frosted || hovered == Some(FlyoutAction::GlassFrosted) { text_pri } else { text_sec },
-                w1 = if !frosted { "600" } else { "500" },
-                c1 = if !frosted || hovered == Some(FlyoutAction::GlassSolid) { text_pri } else { text_sec },
-            );
-            let render_wide_switch = |hr: &HitRect, title: &str, on: bool, pos: f32| -> String {
-                let bg = if hovered == Some(hr.action) { btn_hover } else { card_fill };
-                let sw_bg = if on { sw_on } else { sw_track };
-                let kx = (hr.x + hr.w - 35.0) + pos.clamp(0.0, 1.0) * 14.0;
-                format!(
-                    r##"<rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="8" fill="{bg}" stroke="{cb}" stroke-width="1" />
-                    <text x="{tx:.1}" y="{ty:.1}" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="12" font-weight="500" fill="{tp}">{title}</text>
-                    <rect x="{sx:.1}" y="{sy:.1}" width="34" height="20" rx="10" fill="{sw_bg}" />
-                    <circle cx="{kx:.1}" cy="{ky:.1}" r="7" fill="#FFFFFF" />"##,
-                    x = hr.x, y = hr.y, w = hr.w, h = hr.h,
-                    bg = bg, cb = card_border,
-                    tx = hr.x + 12.0, ty = hr.y + 23.0, tp = text_pri,
-                    title = xml_escape(title),
-                    sx = hr.x + hr.w - 45.0, sy = hr.y + 9.0, sw_bg = sw_bg,
-                    kx = kx, ky = hr.y + 19.0,
-                )
-            };
-            let (pri_bg, pri_fg) = if light {
-                (if hovered == Some(FlyoutAction::Back) { "#2d2d31" } else { "#1b1b1d" }, "#ffffff")
-            } else {
-                (if hovered == Some(FlyoutAction::Back) { "#ffffff" } else { "#ececee" }, "#0b0b0c")
-            };
-            format!(
-                r##"<rect x="18" y="18" width="26" height="24" rx="8" fill="none" />
-                <text x="18" y="34" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="15" font-weight="700" fill="{text_pri}">Cài đặt nâng cao</text>
-                <text x="18" y="50" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.8" fill="{text_sec}">Zeron Design System · Tuỳ chỉnh ứng dụng</text>
-                <rect x="316" y="18" width="26" height="24" rx="8" fill="{close_bg}" stroke="{card_border}" stroke-width="1" />
-                <text x="329" y="34" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="13" font-weight="600" fill="{text_sec}">×</text>
-                {theme_row}
-                {glass_row}
-                {poll_row}
-                {sw_k}
-                {sw_a}
-                {b_log}
-                {b_dbg}
-                <text x="18" y="344" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.5" fill="{text_ter}">Thay đổi được lưu tự động vào Windows Registry</text>
-                <rect x="18" y="364" width="324" height="34" rx="8" fill="{pri_bg}" />
-                <text x="180" y="385" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="12" font-weight="600" fill="{pri_fg}">Xong</text>"##,
-                text_pri = text_pri,
-                text_sec = text_sec,
-                text_ter = text_ter,
-                close_bg = close_bg,
-                card_border = card_border,
-                theme_row = render_seg3(
-                    66.0,
-                    "Giao diện",
-                    anim.seg_pos.pos,
-                    [
-                        ("Tự động", FlyoutAction::ThemeAuto, theme_mode == ThemeMode::Auto),
-                        ("Sáng", FlyoutAction::ThemeLight, theme_mode == ThemeMode::Light),
-                        ("Tối", FlyoutAction::ThemeDark, theme_mode == ThemeMode::Dark),
-                    ],
-                ),
-                glass_row = glass_row,
-                poll_row = render_seg3(
-                    146.0,
-                    "Quét pin",
-                    anim.poll_pos.pos,
-                    [
-                        ("5s", FlyoutAction::Poll5, poll_sec == 5),
-                        ("15s", FlyoutAction::Poll15, poll_sec == 15),
-                        ("30s", FlyoutAction::Poll30, poll_sec == 30),
-                    ],
-                ),
-                sw_k = render_wide_switch(&SETTINGS_HITS[9], "Hiện Kuromi trên Taskbar", s.show_kuromi, anim.kuromi_pos.pos),
-                sw_a = render_wide_switch(&SETTINGS_HITS[10], "Khởi động cùng Windows", s.autostart, anim.autostart_pos.pos),
-                b_log = render_btn(&SETTINGS_HITS[11], "Mở thư mục Log", false),
-                b_dbg = render_btn(&SETTINGS_HITS[12], "Chẩn đoán & Log", false),
-                pri_bg = pri_bg,
-                pri_fg = pri_fg,
-            )
-        }
-        FlyoutView::ConfirmQuit => {
-            let (danger_bg, danger_fg) = if hovered == Some(FlyoutAction::ConfirmQuit) {
-                ("#dc2626", "#ffffff")
-            } else {
-                ("#ef4444", "#ffffff")
-            };
-            format!(
-                r##"<circle cx="30" cy="34" r="6" fill="#ef4444" />
-                <text x="44" y="38" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="14.5" font-weight="700" fill="{text_pri}">Thoát Leobog Hi75C Pro?</text>
-                <rect x="18" y="58" width="284" height="68" rx="10" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
-                <text x="30" y="84" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="12" fill="{text_pri}">Widget pin và Kuromi trên Taskbar sẽ dừng.</text>
-                <text x="30" y="106" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11" fill="{text_sec}">Bạn có thể mở lại từ Start Menu bất kỳ lúc nào.</text>
-                {b_cancel}
-                <rect x="164" y="144" width="138" height="34" rx="8" fill="{danger_bg}" />
-                <text x="233" y="165" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="12" font-weight="600" fill="{danger_fg}">Thoát ngay</text>"##,
-                text_pri = text_pri,
-                text_sec = text_sec,
-                card_fill = card_fill,
-                card_border = card_border,
-                b_cancel = render_btn(&CONFIRM_HITS[0], "Hủy", false),
-                danger_bg = danger_bg,
-                danger_fg = danger_fg,
+                t0 = render_toggle(&MAIN_HITS[3], "Hiện Kuromi", s.show_kuromi),
+                t1 = render_toggle(&MAIN_HITS[4], "Khởi động", s.autostart),
+                b0 = render_btn(&MAIN_HITS[5], "Làm mới", false),
+                b1 = render_btn(&MAIN_HITS[6], &format!("Cập nhật (v{})", crate::updater::APP_VERSION), false),
+                b2 = render_btn(&MAIN_HITS[7], "Chẩn đoán & Log", false),
+                b3 = render_btn(&MAIN_HITS[8], "Thoát", true),
             )
         }
         FlyoutView::Diagnostics { lines, copied, .. } => {
@@ -1201,35 +744,19 @@ fn build_flyout_svg(
             )
         }
         FlyoutView::Notice { title, lines, is_error, url } => {
-            let (title_col, halo_fill, halo_edge) = if *is_error {
-                if light {
-                    ("#dc2626", "rgba(220,38,38,0.08)", "rgba(220,38,38,0.22)")
-                } else {
-                    ("#f87171", "rgba(248,113,113,0.12)", "rgba(248,113,113,0.26)")
-                }
-            } else if light {
-                (accent, "rgba(122,85,196,0.09)", "rgba(122,85,196,0.22)")
+            let title_col = if *is_error {
+                if light { "#dc2626" } else { "#f87171" }
             } else {
-                (accent, "rgba(146,119,176,0.14)", "rgba(146,119,176,0.28)")
-            };
-            let is_loading = title.contains("Kiểm tra") || title.contains("Chẩn đoán");
-            let halo_spinner = if is_loading {
-                let angle = (anim.frame_tick as f32 * 8.0) % 360.0;
-                format!(
-                    r##"<g transform="translate(158, 117) rotate({:.1})"><circle cx="0" cy="0" r="46" fill="none" stroke="{}" stroke-width="2" stroke-dasharray="38 250" stroke-linecap="round" /></g>"##,
-                    angle, accent
-                )
-            } else {
-                String::new()
+                accent
             };
             let mut rows = String::new();
-            for (idx, line) in lines.iter().take(4).enumerate() {
-                let y = 212.0 + idx as f32 * 18.0;
-                let trimmed: String = line.chars().take(42).collect();
+            for (idx, line) in lines.iter().take(10).enumerate() {
+                let y = 112.0 + idx as f32 * 20.0;
+                let trimmed: String = line.chars().take(44).collect();
                 rows.push_str(&format!(
-                    r##"<text x="158" y="{y:.1}" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.8" fill="{text_sec}">{txt}</text>"##,
+                    r##"<text x="28" y="{y:.1}" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.5" fill="{text_pri}">{txt}</text>"##,
                     y = y,
-                    text_sec = text_sec,
+                    text_pri = text_pri,
                     txt = xml_escape(&trimmed),
                 ));
             }
@@ -1244,55 +771,17 @@ fn build_flyout_svg(
             };
             format!(
                 r##"<rect x="16" y="60" width="284" height="284" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
-                <circle cx="158" cy="117" r="42" fill="{halo_fill}" stroke="{halo_edge}" stroke-width="1" />
-                {halo_spinner}
-                <text x="158" y="186" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="14.5" font-weight="700" fill="{title_col}">{title}</text>
+                <text x="28" y="86" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="13" font-weight="700" fill="{title_col}">{title}</text>
                 {rows}
-                <rect x="28" y="294" width="260" height="38" rx="8" fill="{well_bg}" stroke="{card_border}" stroke-width="1" />
-                <text x="40" y="317" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.8" fill="{text_sec}">Phiên bản: v{ver}</text>
-                <text x="276" y="317" text-anchor="end" font-family="Geist Mono, Consolas, monospace" font-size="10.5" fill="{text_ter}">GitHub Releases</text>
                 {footer}"##,
                 card_fill = card_fill,
                 card_border = card_border,
-                halo_fill = halo_fill,
-                halo_edge = halo_edge,
-                halo_spinner = halo_spinner,
                 title_col = title_col,
                 title = xml_escape(title),
                 rows = rows,
-                well_bg = well_bg,
-                text_sec = text_sec,
-                text_ter = text_ter,
-                ver = crate::updater::APP_VERSION,
                 footer = footer,
             )
         }
-    };
-
-    let header_svg = if matches!(view, FlyoutView::Settings | FlyoutView::ConfirmQuit) {
-        String::new()
-    } else {
-        let gear_bg = if hovered == Some(FlyoutAction::OpenSettings) { btn_hover } else { btn_bg };
-        format!(
-            r##"<circle cx="22" cy="26" r="3.5" fill="{accent}" />
-            <text x="31" y="30" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="{text_pri}">Leobog Hi75C Pro</text>
-            <text x="18" y="46" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.8" fill="{text_sec}">Zeron Glass · v{ver}</text>
-            <rect x="176" y="18" width="92" height="24" rx="6" fill="{mode_bg}" stroke="{mode_edge}" stroke-width="1" />
-            <text x="222" y="33.5" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.2" font-weight="600" fill="{mode_fg}">{mode_label}</text>
-            <rect x="274" y="18" width="26" height="24" rx="8" fill="{gear_bg}" stroke="{card_border}" stroke-width="1" />
-            <circle cx="287" cy="30" r="3.6" fill="none" stroke="{text_sec}" stroke-width="1.5" />
-            <circle cx="287" cy="30" r="6.2" fill="none" stroke="{text_sec}" stroke-width="1.6" stroke-dasharray="1.8 2.1" />"##,
-            accent = accent,
-            text_pri = text_pri,
-            text_sec = text_sec,
-            ver = crate::updater::APP_VERSION,
-            mode_bg = mode_bg,
-            mode_edge = mode_edge,
-            mode_fg = mode_fg,
-            mode_label = mode_label,
-            gear_bg = gear_bg,
-            card_border = card_border,
-        )
     };
 
     format!(
@@ -1308,19 +797,30 @@ fn build_flyout_svg(
                 </linearGradient>
             </defs>
             <rect x="1" y="1" width="{cw}" height="{ch}" rx="12" fill="url(#glassBg)" stroke="{border}" stroke-width="1.1" />
-            {header_svg}
+            <circle cx="22" cy="26" r="3.5" fill="{accent}" />
+            <text x="31" y="30" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="{text_pri}">Leobog Hi75C Pro</text>
+            <text x="18" y="46" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.8" fill="{text_sec}">Zeron Glass · v{ver}</text>
+            <rect x="206" y="19" width="94" height="22" rx="6" fill="{mode_bg}" stroke="{mode_edge}" stroke-width="1" />
+            <text x="253" y="33.5" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.5" font-weight="600" fill="{mode_fg}">{mode_label}</text>
             {body_svg}
         </svg>"##,
-        w = win_w,
-        h = win_h,
-        cw = win_w - 2.0,
-        ch = win_h - 2.0,
+        w = FLYOUT_W,
+        h = FLYOUT_H,
+        cw = FLYOUT_W - 2.0,
+        ch = FLYOUT_H - 2.0,
         bg_top = bg_top,
         bg_bot = bg_bot,
         border = border,
+        accent = accent,
+        text_pri = text_pri,
+        text_sec = text_sec,
+        ver = crate::updater::APP_VERSION,
+        mode_bg = mode_bg,
+        mode_edge = mode_edge,
+        mode_fg = mode_fg,
+        mode_label = mode_label,
         accent_a = accent_a,
         accent_b = accent_b,
-        header_svg = header_svg,
         body_svg = body_svg,
     )
 }
@@ -1330,8 +830,6 @@ fn hit_test(state: &FlyoutState, lparam: LPARAM) -> Option<FlyoutAction> {
     let py = ((lparam >> 16) & 0xFFFF) as i16 as f32 / state.scale.max(1.0);
     let zones: &[HitRect] = match &state.view {
         FlyoutView::Main => &MAIN_HITS,
-        FlyoutView::Settings => &SETTINGS_HITS,
-        FlyoutView::ConfirmQuit => &CONFIRM_HITS,
         FlyoutView::Diagnostics { .. } => &SUB_HITS_TWO,
         FlyoutView::Notice { url, .. } => {
             if url.is_some() {
@@ -1369,7 +867,6 @@ unsafe extern "system" fn flyout_wnd_proc(
         match msg {
             WM_ACTIVATE => {
                 if (wparam & 0xFFFF) as u32 == WA_INACTIVE as u32 {
-                    KillTimer(hwnd, TIMER_ANIM_ID);
                     ShowWindow(hwnd, SW_HIDE);
                     SetWindowPos(
                         state.widget_hwnd,
@@ -1385,48 +882,7 @@ unsafe extern "system" fn flyout_wnd_proc(
             }
             WM_KEYDOWN => {
                 if wparam as i32 == VK_ESCAPE {
-                    KillTimer(hwnd, TIMER_ANIM_ID);
                     ShowWindow(hwnd, SW_HIDE);
-                }
-                0
-            }
-            WM_TIMER => {
-                if wparam == TIMER_ANIM_ID && IsWindowVisible(hwnd) != 0 {
-                    state.anim.frame_tick = state.anim.frame_tick.wrapping_add(1);
-                    let mut dirty = false;
-                    if state.anim.open_alpha < 1.0 {
-                        state.anim.open_alpha = (state.anim.open_alpha + 0.14).min(1.0);
-                        dirty = true;
-                    }
-                    // Zeron spring constants: stiffness = 420, damping = 30, dt = 0.016s
-                    if state.anim.seg_pos.step(420.0, 30.0, 0.016) {
-                        dirty = true;
-                    }
-                    if state.anim.glass_pos.step(420.0, 30.0, 0.016) {
-                        dirty = true;
-                    }
-                    if state.anim.poll_pos.step(420.0, 30.0, 0.016) {
-                        dirty = true;
-                    }
-                    if state.anim.kuromi_pos.step(420.0, 30.0, 0.016) {
-                        dirty = true;
-                    }
-                    if state.anim.autostart_pos.step(420.0, 30.0, 0.016) {
-                        dirty = true;
-                    }
-                    if state.anim.bar_pct.step(260.0, 26.0, 0.016) {
-                        dirty = true;
-                    }
-                    if state.anim.refresh_ticks > 0 {
-                        state.anim.refresh_ticks -= 1;
-                        dirty = true;
-                    }
-                    if matches!(state.view, FlyoutView::Notice { .. }) {
-                        dirty = true;
-                    }
-                    if dirty {
-                        render_flyout(state);
-                    }
                 }
                 0
             }
@@ -1461,72 +917,18 @@ unsafe extern "system" fn flyout_wnd_proc(
                     match action {
                         FlyoutAction::ThemeAuto => {
                             set_theme_mode(ThemeMode::Auto);
-                            state.anim.seg_pos.target = 0.0;
-                            apply_backdrop_blur(hwnd, is_light_theme(), get_glass_mode() == GlassMode::Frosted);
                             render_flyout(state);
                         }
                         FlyoutAction::ThemeLight => {
                             set_theme_mode(ThemeMode::Light);
-                            state.anim.seg_pos.target = 1.0;
-                            apply_backdrop_blur(hwnd, is_light_theme(), get_glass_mode() == GlassMode::Frosted);
                             render_flyout(state);
                         }
                         FlyoutAction::ThemeDark => {
                             set_theme_mode(ThemeMode::Dark);
-                            state.anim.seg_pos.target = 2.0;
-                            apply_backdrop_blur(hwnd, is_light_theme(), get_glass_mode() == GlassMode::Frosted);
                             render_flyout(state);
-                        }
-                        FlyoutAction::GlassFrosted => {
-                            set_glass_mode(GlassMode::Frosted);
-                            state.anim.glass_pos.target = 0.0;
-                            apply_backdrop_blur(hwnd, is_light_theme(), true);
-                            render_flyout(state);
-                        }
-                        FlyoutAction::GlassSolid => {
-                            set_glass_mode(GlassMode::Solid);
-                            state.anim.glass_pos.target = 1.0;
-                            apply_backdrop_blur(hwnd, is_light_theme(), false);
-                            render_flyout(state);
-                        }
-                        FlyoutAction::Poll5 => {
-                            set_poll_interval_sec(5);
-                            state.anim.poll_pos.target = 0.0;
-                            render_flyout(state);
-                        }
-                        FlyoutAction::Poll15 => {
-                            set_poll_interval_sec(15);
-                            state.anim.poll_pos.target = 1.0;
-                            render_flyout(state);
-                        }
-                        FlyoutAction::Poll30 => {
-                            set_poll_interval_sec(30);
-                            state.anim.poll_pos.target = 2.0;
-                            render_flyout(state);
-                        }
-                        FlyoutAction::OpenSettings => {
-                            state.view = FlyoutView::Settings;
-                            state.hovered = None;
-                            reposition_for_view(state);
-                            render_flyout(state);
-                        }
-                        FlyoutAction::OpenLogDir => {
-                            if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                                let dir = format!("{}\\LeobogHi75Battery", local);
-                                let wide_d = to_wide(&dir);
-                                winapi::um::shellapi::ShellExecuteW(
-                                    null_mut(),
-                                    to_wide("open").as_ptr(),
-                                    wide_d.as_ptr(),
-                                    null_mut(),
-                                    null_mut(),
-                                    SW_SHOW,
-                                );
-                            }
                         }
                         FlyoutAction::ToggleKuromi => {
                             state.snapshot.show_kuromi = !state.snapshot.show_kuromi;
-                            state.anim.kuromi_pos.target = if state.snapshot.show_kuromi { 1.0 } else { 0.0 };
                             if let Some(ref mut cb) = state.on_toggle_kuromi {
                                 cb();
                             }
@@ -1534,7 +936,6 @@ unsafe extern "system" fn flyout_wnd_proc(
                         }
                         FlyoutAction::ToggleAutostart => {
                             state.snapshot.autostart = !state.snapshot.autostart;
-                            state.anim.autostart_pos.target = if state.snapshot.autostart { 1.0 } else { 0.0 };
                             PostThreadMessageW(
                                 state.main_thread_id,
                                 crate::widget::WM_WIDGET_TOGGLE_AUTOSTART,
@@ -1544,8 +945,6 @@ unsafe extern "system" fn flyout_wnd_proc(
                             render_flyout(state);
                         }
                         FlyoutAction::Refresh => {
-                            state.anim.refresh_ticks = 45;
-                            render_flyout(state);
                             PostThreadMessageW(
                                 state.main_thread_id,
                                 crate::widget::WM_WIDGET_REFRESH,
@@ -1577,7 +976,6 @@ unsafe extern "system" fn flyout_wnd_proc(
                                 url: None,
                             };
                             state.hovered = None;
-                            reposition_for_view(state);
                             render_flyout(state);
                             PostThreadMessageW(
                                 state.main_thread_id,
@@ -1587,13 +985,6 @@ unsafe extern "system" fn flyout_wnd_proc(
                             );
                         }
                         FlyoutAction::Quit => {
-                            state.view = FlyoutView::ConfirmQuit;
-                            state.hovered = None;
-                            reposition_for_view(state);
-                            render_flyout(state);
-                        }
-                        FlyoutAction::ConfirmQuit => {
-                            KillTimer(hwnd, TIMER_ANIM_ID);
                             ShowWindow(hwnd, SW_HIDE);
                             PostThreadMessageW(
                                 state.main_thread_id,
@@ -1605,7 +996,6 @@ unsafe extern "system" fn flyout_wnd_proc(
                         FlyoutAction::Back => {
                             state.view = FlyoutView::Main;
                             state.hovered = None;
-                            reposition_for_view(state);
                             render_flyout(state);
                         }
                         FlyoutAction::CopyLog => {
