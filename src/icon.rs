@@ -99,6 +99,126 @@ pub fn set_theme_mode(mode: ThemeMode) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum GlassMode {
+    Frosted = 0,
+    Solid = 1,
+}
+
+impl GlassMode {
+    pub fn from_u8(v: u8) -> Self {
+        if v == 1 { GlassMode::Solid } else { GlassMode::Frosted }
+    }
+}
+
+static GLASS_MODE: AtomicU8 = AtomicU8::new(255);
+static POLL_INTERVAL: AtomicU8 = AtomicU8::new(0);
+
+fn read_app_dword(name: &str) -> Option<u32> {
+    let subkey: Vec<u16> = "Software\\LeobogHi75Battery\0".encode_utf16().collect();
+    let val_name: Vec<u16> = format!("{}\0", name).encode_utf16().collect();
+    let mut hkey: winapi::shared::minwindef::HKEY = std::ptr::null_mut();
+    unsafe {
+        if winapi::um::winreg::RegOpenKeyExW(
+            winapi::um::winreg::HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            winapi::um::winnt::KEY_READ,
+            &mut hkey,
+        ) == 0
+        {
+            let mut data: u32 = 0;
+            let mut data_size = std::mem::size_of::<u32>() as u32;
+            let res = winapi::um::winreg::RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut data as *mut u32 as _,
+                &mut data_size,
+            );
+            winapi::um::winreg::RegCloseKey(hkey);
+            if res == 0 {
+                return Some(data);
+            }
+        }
+    }
+    None
+}
+
+fn write_app_dword(name: &str, data: u32) {
+    let subkey: Vec<u16> = "Software\\LeobogHi75Battery\0".encode_utf16().collect();
+    let val_name: Vec<u16> = format!("{}\0", name).encode_utf16().collect();
+    let mut hkey: winapi::shared::minwindef::HKEY = std::ptr::null_mut();
+    unsafe {
+        if winapi::um::winreg::RegCreateKeyExW(
+            winapi::um::winreg::HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            winapi::um::winnt::KEY_WRITE,
+            std::ptr::null_mut(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            winapi::um::winreg::RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                winapi::um::winnt::REG_DWORD,
+                &data as *const u32 as *const u8,
+                std::mem::size_of::<u32>() as u32,
+            );
+            winapi::um::winreg::RegCloseKey(hkey);
+        }
+    }
+}
+
+pub fn get_glass_mode() -> GlassMode {
+    let cached = GLASS_MODE.load(Ordering::Relaxed);
+    if cached != 255 {
+        return GlassMode::from_u8(cached);
+    }
+    let loaded = read_app_dword("GlassMode")
+        .map(|v| GlassMode::from_u8(v as u8))
+        .unwrap_or(GlassMode::Frosted);
+    GLASS_MODE.store(loaded as u8, Ordering::Relaxed);
+    loaded
+}
+
+pub fn set_glass_mode(mode: GlassMode) {
+    GLASS_MODE.store(mode as u8, Ordering::Relaxed);
+    write_app_dword("GlassMode", mode as u32);
+}
+
+pub fn get_poll_interval_sec() -> u8 {
+    let cached = POLL_INTERVAL.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let loaded = match read_app_dword("PollIntervalSec") {
+        Some(5) => 5,
+        Some(15) => 15,
+        Some(30) => 30,
+        _ => 15,
+    };
+    POLL_INTERVAL.store(loaded, Ordering::Relaxed);
+    loaded
+}
+
+pub fn set_poll_interval_sec(sec: u8) {
+    let clamped = match sec {
+        5 => 5,
+        30 => 30,
+        _ => 15,
+    };
+    POLL_INTERVAL.store(clamped, Ordering::Relaxed);
+    write_app_dword("PollIntervalSec", clamped as u32);
+}
+
 static FONT_DB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
 
 pub fn get_font_db() -> Arc<fontdb::Database> {
