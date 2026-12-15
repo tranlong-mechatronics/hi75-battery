@@ -261,12 +261,12 @@ unsafe fn render_flyout(state: &FlyoutState) {
         if !hbitmap.is_null() && !bits.is_null() {
             copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
             let old = SelectObject(mem_dc, hbitmap as *mut _);
-            let pt_src = POINT { x: 0, y: 0 };
-            let sz = SIZE {
+            let mut pt_src = POINT { x: 0, y: 0 };
+            let mut sz = SIZE {
                 cx: width_px as i32,
                 cy: height_px as i32,
             };
-            let blend = BLENDFUNCTION {
+            let mut blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER,
                 BlendFlags: 0,
                 SourceConstantAlpha: 255,
@@ -276,11 +276,11 @@ unsafe fn render_flyout(state: &FlyoutState) {
                 state.hwnd,
                 screen_dc,
                 null_mut(),
-                &sz,
+                &mut sz,
                 mem_dc,
-                &pt_src,
+                &mut pt_src,
                 0,
-                &blend,
+                &mut blend,
                 ULW_ALPHA,
             );
             SelectObject(mem_dc, old);
