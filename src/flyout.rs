@@ -229,8 +229,12 @@ unsafe fn render_flyout(state: &FlyoutState) {
     opt.fontdb = get_font_db();
     opt.font_family = "Segoe UI Variable Text".to_string();
 
-    let Ok(tree) = Tree::from_str(&svg, &opt) else {
-        return;
+    let tree = match Tree::from_str(&svg, &opt) {
+        Ok(t) => t,
+        Err(e) => {
+            crate::log(&format!("Flyout: SVG parse error: {:?}", e));
+            return;
+        }
     };
     let Some(mut pixmap) = Pixmap::new(width_px, height_px) else {
         return;
@@ -465,7 +469,7 @@ fn build_flyout_svg(s: &FlyoutSnapshot, hovered: Option<FlyoutAction>) -> String
         "{}\n{}\n{}\n{}",
         render_btn(&HIT_ZONES[2], "Làm mới", false),
         render_btn(&HIT_ZONES[3], &format!("Cập nhật (v{})", crate::updater::APP_VERSION), false),
-        render_btn(&HIT_ZONES[4], "Chẩn đoán & Log", false),
+        render_btn(&HIT_ZONES[4], "Chẩn đoán &amp; Log", false),
         render_btn(&HIT_ZONES[5], "Thoát", true),
     );
 
