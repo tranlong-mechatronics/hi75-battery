@@ -350,6 +350,10 @@ unsafe fn render_flyout(state: &FlyoutState) {
         bgra.push(px.alpha());
     }
 
+    if matches!(state.view, FlyoutView::Notice { .. }) {
+        blit_kuromi_hero_bgra(&mut bgra, width_px, height_px, scale);
+    }
+
     unsafe {
         let screen_dc = GetDC(null_mut());
         let mem_dc = CreateCompatibleDC(screen_dc);
@@ -393,6 +397,64 @@ unsafe fn render_flyout(state: &FlyoutState) {
         }
         DeleteDC(mem_dc);
         ReleaseDC(null_mut(), screen_dc);
+    }
+}
+
+fn get_kuromi_hero() -> &'static image::RgbaImage {
+    static HERO: std::sync::OnceLock<image::RgbaImage> = std::sync::OnceLock::new();
+    HERO.get_or_init(|| {
+        image::load_from_memory(include_bytes!("../assets/kuromi_hero.png"))
+            .expect("Failed to decode kuromi_hero.png")
+            .into_rgba8()
+    })
+}
+
+fn blit_kuromi_hero_bgra(canvas: &mut [u8], canvas_w: u32, canvas_h: u32, scale: f32) {
+    let src = get_kuromi_hero();
+    let target_h = (92.0 * scale).round().max(1.0) as u32;
+    let target_w = ((src.width() as f32 / src.height().max(1) as f32) * target_h as f32)
+        .round()
+        .max(1.0) as u32;
+    let resized = image::imageops::resize(
+        src,
+        target_w,
+        target_h,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let dst_x = ((FLYOUT_W * scale) as i32 - target_w as i32) / 2;
+    let dst_y = (78.0 * scale).round() as i32;
+
+    for sy in 0..target_h as i32 {
+        let cy = dst_y + sy;
+        if cy < 0 || cy >= canvas_h as i32 {
+            continue;
+        }
+        for sx in 0..target_w as i32 {
+            let cx = dst_x + sx;
+            if cx < 0 || cx >= canvas_w as i32 {
+                continue;
+            }
+            let p = resized.get_pixel(sx as u32, sy as u32);
+            let sa = p[3] as u32;
+            if sa == 0 {
+                continue;
+            }
+            let sr = (p[0] as u32 * sa + 127) / 255;
+            let sg = (p[1] as u32 * sa + 127) / 255;
+            let sb = (p[2] as u32 * sa + 127) / 255;
+
+            let idx = ((cy as u32 * canvas_w + cx as u32) * 4) as usize;
+            let db = canvas[idx] as u32;
+            let dg = canvas[idx + 1] as u32;
+            let dr = canvas[idx + 2] as u32;
+            let da = canvas[idx + 3] as u32;
+
+            let inv_sa = 255 - sa;
+            canvas[idx] = (sb + (db * inv_sa + 127) / 255).min(255) as u8;
+            canvas[idx + 1] = (sg + (dg * inv_sa + 127) / 255).min(255) as u8;
+            canvas[idx + 2] = (sr + (dr * inv_sa + 127) / 255).min(255) as u8;
+            canvas[idx + 3] = (sa + (da * inv_sa + 127) / 255).min(255) as u8;
+        }
     }
 }
 
@@ -744,19 +806,25 @@ fn build_flyout_svg(
             )
         }
         FlyoutView::Notice { title, lines, is_error, url } => {
-            let title_col = if *is_error {
-                if light { "#dc2626" } else { "#f87171" }
+            let (title_col, halo_fill, halo_edge) = if *is_error {
+                if light {
+                    ("#dc2626", "rgba(220,38,38,0.08)", "rgba(220,38,38,0.22)")
+                } else {
+                    ("#f87171", "rgba(248,113,113,0.12)", "rgba(248,113,113,0.26)")
+                }
+            } else if light {
+                (accent, "rgba(122,85,196,0.09)", "rgba(122,85,196,0.22)")
             } else {
-                accent
+                (accent, "rgba(146,119,176,0.14)", "rgba(146,119,176,0.28)")
             };
             let mut rows = String::new();
-            for (idx, line) in lines.iter().take(10).enumerate() {
-                let y = 112.0 + idx as f32 * 20.0;
-                let trimmed: String = line.chars().take(44).collect();
+            for (idx, line) in lines.iter().take(4).enumerate() {
+                let y = 218.0 + idx as f32 * 18.0;
+                let trimmed: String = line.chars().take(42).collect();
                 rows.push_str(&format!(
-                    r##"<text x="28" y="{y:.1}" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.5" fill="{text_pri}">{txt}</text>"##,
+                    r##"<text x="158" y="{y:.1}" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.8" fill="{text_sec}">{txt}</text>"##,
                     y = y,
-                    text_pri = text_pri,
+                    text_sec = text_sec,
                     txt = xml_escape(&trimmed),
                 ));
             }
@@ -771,14 +839,24 @@ fn build_flyout_svg(
             };
             format!(
                 r##"<rect x="16" y="60" width="284" height="284" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
-                <text x="28" y="86" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="13" font-weight="700" fill="{title_col}">{title}</text>
+                <circle cx="158" cy="124" r="50" fill="{halo_fill}" stroke="{halo_edge}" stroke-width="1" />
+                <text x="158" y="196" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="14.5" font-weight="700" fill="{title_col}">{title}</text>
                 {rows}
+                <rect x="28" y="294" width="260" height="38" rx="8" fill="{well_bg}" stroke="{card_border}" stroke-width="1" />
+                <text x="40" y="317" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.8" fill="{text_sec}">Phiên bản: v{ver}</text>
+                <text x="276" y="317" text-anchor="end" font-family="Geist Mono, Consolas, monospace" font-size="10.5" fill="{text_ter}">GitHub Releases</text>
                 {footer}"##,
                 card_fill = card_fill,
                 card_border = card_border,
+                halo_fill = halo_fill,
+                halo_edge = halo_edge,
                 title_col = title_col,
                 title = xml_escape(title),
                 rows = rows,
+                well_bg = well_bg,
+                text_sec = text_sec,
+                text_ter = text_ter,
+                ver = crate::updater::APP_VERSION,
                 footer = footer,
             )
         }
