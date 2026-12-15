@@ -8,8 +8,9 @@ use std::thread;
 use std::time::Duration;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const GITHUB_API_LATEST: &str =
-    "https://api.github.com/repos/tranlong-mechatronics/hi75-battery/releases/latest";
+const GITHUB_RELEASES_LATEST_URL: &str =
+    "https://github.com/tranlong-mechatronics/hi75-battery/releases/latest";
+const RELEASE_ASSET_NAME: &str = "Leobog-Hi75C-Pro-Battery.exe";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 static IS_CHECKING: AtomicBool = AtomicBool::new(false);
 
@@ -74,17 +75,19 @@ pub fn check_and_apply_update(manual: bool) -> bool {
         return false;
     }
 
-    // Query latest release tag and asset download URL via curl.exe (built into Windows 10/11)
+    // Query latest release tag via GitHub web redirect (avoids 60 req/hr unauthenticated API rate limit)
     let Ok(output) = Command::new("curl.exe")
         .args([
-            "-sL",
+            "-sIL",
+            "-o",
+            "NUL",
+            "-w",
+            "%{url_effective}",
             "--max-time",
             "20",
             "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
             "User-Agent: LeobogHi75BatteryUpdater",
-            GITHUB_API_LATEST,
+            GITHUB_RELEASES_LATEST_URL,
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -102,8 +105,13 @@ pub fn check_and_apply_update(manual: bool) -> bool {
         return false;
     }
 
-    let body = String::from_utf8_lossy(&output.stdout);
-    let Some(remote_tag) = extract_json_string(&body, "tag_name") else {
+    let effective_url = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let Some(remote_tag) = effective_url
+        .split("/releases/tag/")
+        .nth(1)
+        .map(|s| s.trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+    else {
         if manual {
             show_error_box("Không đọc được thông tin phiên bản mới từ GitHub.");
         }
@@ -120,16 +128,10 @@ pub fn check_and_apply_update(manual: bool) -> bool {
         return false;
     }
 
-    // Find browser_download_url ending with .exe
-    let Some(download_url) = extract_exe_download_url(&body) else {
-        if manual {
-            show_error_box(&format!(
-                "Phát hiện bản mới {} nhưng chưa có file .exe đính kèm trên GitHub.",
-                remote_tag
-            ));
-        }
-        return false;
-    };
+    let download_url = format!(
+        "https://github.com/tranlong-mechatronics/hi75-battery/releases/download/{}/{}",
+        remote_tag, RELEASE_ASSET_NAME
+    );
 
     let new_exe: PathBuf = current_exe.with_extension("exe.new");
     let old_exe: PathBuf = current_exe.with_extension("exe.old");
