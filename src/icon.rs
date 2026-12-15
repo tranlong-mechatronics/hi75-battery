@@ -202,9 +202,9 @@ pub fn create_taskbar_widget_bgra(
     };
 
     let (pill_fill, pill_stroke) = match (hovered, light_mode) {
-        (true, true) => ("rgba(255, 255, 255, 0.78)", "rgba(15, 23, 42, 0.14)"),
+        (true, true) => ("rgba(255, 255, 255, 0.65)", "rgba(15, 23, 42, 0.14)"),
         (true, false) => ("rgba(255, 255, 255, 0.14)", "rgba(255, 255, 255, 0.20)"),
-        (false, true) => ("rgba(255, 255, 255, 0.42)", "rgba(15, 23, 42, 0.08)"),
+        (false, true) => ("rgba(255, 255, 255, 0.26)", "rgba(15, 23, 42, 0.08)"),
         (false, false) => ("rgba(255, 255, 255, 0.06)", "rgba(255, 255, 255, 0.10)"),
     };
 

@@ -912,7 +912,7 @@ unsafe extern "system" fn widget_wnd_proc(
                 0
             }
             WM_RBUTTONUP => {
-                show_context_menu(state);
+                flyout::toggle_flyout(state.flyout_hwnd, state.hwnd, make_snapshot(state));
                 0
             }
             WM_SETTINGCHANGE | WM_DPICHANGED => {
