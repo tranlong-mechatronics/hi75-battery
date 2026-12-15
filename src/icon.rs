@@ -175,7 +175,7 @@ fn battery_fill_color(battery_opt: Option<u8>, is_charging: bool) -> &'static st
 /// Renders the square system tray icon at `size x size` physical pixels (RGBA8 unpremultiplied).
 pub fn create_battery_icon(battery_opt: Option<u8>, is_charging: bool, size: u32) -> Vec<u8> {
     let size = size.max(16);
-    let light_mode = is_light_theme();
+    let light_mode = is_system_light_theme();
     let stroke_color = if light_mode { "#1E293B" } else { "#F8FAFC" };
     let fill_color = battery_fill_color(battery_opt, is_charging);
 
@@ -284,7 +284,7 @@ pub fn create_taskbar_widget_bgra(
     let kuromi_left_dip = 3.0f32;
     let kuromi_gap_dip = 3.5f32;
 
-    let light_mode = is_light_theme();
+    let light_mode = is_system_light_theme();
     let is_active = battery_opt.is_some() || is_charging;
     let text_color = match (light_mode, is_active) {
         (true, true) => "#111827",

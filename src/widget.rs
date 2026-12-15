@@ -1,6 +1,6 @@
 use crate::flyout::{self, FlyoutSnapshot};
 use crate::hid::ConnectionKind;
-use crate::icon::{create_taskbar_widget_bgra, is_light_theme, WIDGET_LOGICAL_HEIGHT};
+use crate::icon::{create_taskbar_widget_bgra, is_system_light_theme, WIDGET_LOGICAL_HEIGHT};
 use winapi::ctypes::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{copy_nonoverlapping, null_mut};
@@ -136,7 +136,7 @@ impl TaskbarWidget {
                 height_px: initial_h,
                 pos_x: 0,
                 pos_y: 0,
-                last_light_theme: is_light_theme(),
+                last_light_theme: is_system_light_theme(),
                 tooltip_text,
                 show_kuromi: true,
                 anim_frame: 0,
@@ -247,7 +247,7 @@ impl TaskbarWidget {
     ) {
         unsafe {
             let state = &mut *self.state_ptr;
-            let light_now = is_light_theme();
+            let light_now = is_system_light_theme();
             let visual_changed = state.battery != battery
                 || state.charging != charging
                 || state.mode != mode
@@ -715,7 +715,7 @@ unsafe fn sync_position_and_visibility(state: &mut WidgetState, force: bool) {
     let dpi = unsafe { GetDpiForWindow(shell_tray) };
     let new_scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
     let scale_changed = (new_scale - state.scale).abs() > 0.01;
-    let light_now = is_light_theme();
+    let light_now = is_system_light_theme();
     let theme_changed = light_now != state.last_light_theme;
 
     if scale_changed || theme_changed {
