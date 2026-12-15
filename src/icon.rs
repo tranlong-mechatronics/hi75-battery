@@ -6,7 +6,7 @@ pub const WIDGET_LOGICAL_HEIGHT: f32 = 32.0;
 
 static FONT_DB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
 
-fn get_font_db() -> Arc<fontdb::Database> {
+pub fn get_font_db() -> Arc<fontdb::Database> {
     FONT_DB
         .get_or_init(|| {
             let mut db = fontdb::Database::new();
@@ -201,16 +201,11 @@ pub fn create_taskbar_widget_bgra(
         "#F8FAFC"
     };
 
-    // Tiny alpha (0.004) when unhovered ensures Windows hit-testing catches mouse events
-    // across the whole pill while staying visually transparent over the taskbar.
-    let (pill_fill, pill_stroke) = if hovered {
-        if light_mode {
-            ("rgba(255, 255, 255, 0.55)", "rgba(0, 0, 0, 0.08)")
-        } else {
-            ("rgba(255, 255, 255, 0.10)", "rgba(255, 255, 255, 0.12)")
-        }
-    } else {
-        ("rgba(0, 0, 0, 0.004)", "none")
+    let (pill_fill, pill_stroke) = match (hovered, light_mode) {
+        (true, true) => ("rgba(255, 255, 255, 0.78)", "rgba(15, 23, 42, 0.14)"),
+        (true, false) => ("rgba(255, 255, 255, 0.14)", "rgba(255, 255, 255, 0.20)"),
+        (false, true) => ("rgba(255, 255, 255, 0.42)", "rgba(15, 23, 42, 0.08)"),
+        (false, false) => ("rgba(255, 255, 255, 0.06)", "rgba(255, 255, 255, 0.10)"),
     };
 
     // Gradient stops matching the reference image (smooth green -> lime, or warm red-orange -> amber)
@@ -331,7 +326,7 @@ pub fn create_taskbar_widget_bgra(
     let final_svg = format!(
         r##"
         <svg xmlns="http://www.w3.org/2000/svg" width="{:.2}" height="{:.2}" viewBox="0 0 {:.2} {:.2}">
-            <rect x="0.5" y="0.5" width="{:.2}" height="{:.2}" rx="4.5"
+            <rect x="0.5" y="1.5" width="{:.2}" height="{:.2}" rx="9.0"
                   fill="{}" stroke="{}" stroke-width="1" />
             <g transform="translate({:.2}, 0)">
                 {}
@@ -343,7 +338,7 @@ pub fn create_taskbar_widget_bgra(
         width_dip,
         height_dip,
         width_dip - 1.0,
-        height_dip - 1.0,
+        height_dip - 3.0,
         pill_fill,
         pill_stroke,
         x_shift,

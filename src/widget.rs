@@ -1,3 +1,5 @@
+use crate::flyout::{self, FlyoutSnapshot};
+use crate::hid::ConnectionKind;
 use crate::icon::{create_taskbar_widget_bgra, is_light_theme, WIDGET_LOGICAL_HEIGHT};
 use winapi::ctypes::c_void;
 use std::mem::{size_of, zeroed};
@@ -51,11 +53,16 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 struct WidgetState {
     hwnd: HWND,
+    flyout_hwnd: HWND,
     tooltip_hwnd: HWND,
     main_thread_id: u32,
     autostart_enabled: Arc<AtomicBool>,
     battery: Option<u8>,
     charging: bool,
+    mode: Option<ConnectionKind>,
+    last_known_pct: Option<u8>,
+    last_known_time: Option<String>,
+    history: Vec<u8>,
     hovered: bool,
     visible: bool,
     scale: f32,
@@ -112,11 +119,16 @@ impl TaskbarWidget {
 
             let state = Box::new(WidgetState {
                 hwnd: null_mut(),
+                flyout_hwnd: null_mut(),
                 tooltip_hwnd: null_mut(),
                 main_thread_id,
                 autostart_enabled,
                 battery: None,
                 charging: false,
+                mode: None,
+                last_known_pct: None,
+                last_known_time: None,
+                history: Vec::new(),
                 hovered: false,
                 visible: false,
                 scale: initial_scale,
@@ -157,6 +169,24 @@ impl TaskbarWidget {
             }
 
             (*state_ptr).hwnd = hwnd;
+
+            let initial_snap = make_snapshot(&*state_ptr);
+            let toggle_ptr = state_ptr;
+            (*state_ptr).flyout_hwnd = flyout::create_flyout(
+                main_thread_id,
+                hwnd,
+                initial_snap,
+                Box::new(move || {
+                    let st = &mut *toggle_ptr;
+                    st.show_kuromi = !st.show_kuromi;
+                    let old_w = st.width_px;
+                    render_widget(st);
+                    if st.width_px != old_w {
+                        update_tooltip_rect(st);
+                    }
+                    sync_position_and_visibility(st, true);
+                }),
+            );
 
             // Create native Win32 tooltip bound to the widget client rect
             let tt_class = to_wide("tooltips_class32");
@@ -205,17 +235,31 @@ impl TaskbarWidget {
         }
     }
 
-    pub fn update(&mut self, battery: Option<u8>, charging: bool, tooltip: &str) {
+    pub fn update(
+        &mut self,
+        battery: Option<u8>,
+        charging: bool,
+        mode: Option<ConnectionKind>,
+        last_known_pct: Option<u8>,
+        last_known_time: Option<String>,
+        history: Vec<u8>,
+        tooltip: &str,
+    ) {
         unsafe {
             let state = &mut *self.state_ptr;
             let light_now = is_light_theme();
             let visual_changed = state.battery != battery
                 || state.charging != charging
+                || state.mode != mode
                 || state.last_light_theme != light_now;
             let tip_changed = state.tooltip_text != tooltip;
 
             state.battery = battery;
             state.charging = charging;
+            state.mode = mode;
+            state.last_known_pct = last_known_pct;
+            state.last_known_time = last_known_time;
+            state.history = history;
             state.last_light_theme = light_now;
 
             if tip_changed {
@@ -231,13 +275,31 @@ impl TaskbarWidget {
                 }
                 sync_position_and_visibility(state, state.width_px != old_w);
             }
+
+            flyout::update_flyout_snapshot(state.flyout_hwnd, make_snapshot(state));
         }
+    }
+}
+
+fn make_snapshot(state: &WidgetState) -> FlyoutSnapshot {
+    FlyoutSnapshot {
+        battery: state.battery,
+        charging: state.charging,
+        mode: state.mode,
+        last_known_pct: state.last_known_pct,
+        last_known_time: state.last_known_time.clone(),
+        history: state.history.clone(),
+        show_kuromi: state.show_kuromi,
+        autostart: state.autostart_enabled.load(Ordering::SeqCst),
     }
 }
 
 impl Drop for TaskbarWidget {
     fn drop(&mut self) {
         unsafe {
+            if !self.state_ptr.is_null() && !(*self.state_ptr).flyout_hwnd.is_null() {
+                DestroyWindow((*self.state_ptr).flyout_hwnd);
+            }
             if !self.hwnd.is_null() {
                 KillTimer(self.hwnd, TIMER_SYNC_ID);
                 DestroyWindow(self.hwnd);
@@ -845,6 +907,7 @@ unsafe extern "system" fn widget_wnd_proc(
             WM_LBUTTONUP => {
                 state.love_ticks_left = 14;
                 render_widget(state);
+                flyout::toggle_flyout(state.flyout_hwnd, state.hwnd, make_snapshot(state));
                 PostThreadMessageW(state.main_thread_id, WM_WIDGET_REFRESH, 0, 0);
                 0
             }

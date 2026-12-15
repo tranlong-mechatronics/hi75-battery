@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod flyout;
 mod hid;
 mod icon;
 mod kuromi;
@@ -127,16 +128,69 @@ fn show_debug_report() {
     }
 }
 
-fn format_tooltip(battery_opt: Option<u8>, is_charging: bool) -> String {
-    match (battery_opt, is_charging) {
-        (Some(pct), true) => format!("Leobog Hi75C Pro: {}% (Đang sạc ⚡ — Kuromi vui vẻ!)", pct),
-        (Some(pct), false) if pct <= 20 => {
+fn format_tooltip(
+    battery_opt: Option<u8>,
+    is_charging: bool,
+    mode: Option<ConnectionKind>,
+) -> String {
+    match (mode, battery_opt, is_charging) {
+        (_, Some(pct), true) => format!("Leobog Hi75C Pro: {}% (Đang sạc ⚡ — Kuromi vui vẻ!)", pct),
+        (_, Some(pct), false) if pct <= 20 => {
             format!("Leobog Hi75C Pro: {}% (Pin yếu rùi, cắm sạc cho Kuromi nhé! 🥺)", pct)
         }
-        (Some(pct), false) => format!("Leobog Hi75C Pro: {}% (Đang dùng pin — Kuromi đang canh pin 💜)", pct),
-        (None, true) => "Leobog Hi75C Pro: Đang sạc qua dây USB ⚡".to_string(),
-        (None, false) => "Leobog Hi75C Pro: Đang ngủ Zzz / Chưa kết nối".to_string(),
+        (_, Some(pct), false) => format!("Leobog Hi75C Pro: {}% (Đang dùng pin — Kuromi đang canh pin 💜)", pct),
+        (Some(ConnectionKind::Wired), None, true) => {
+            "Leobog Hi75C Pro: Đã cắm USB · Đang sạc ⚡".to_string()
+        }
+        (Some(ConnectionKind::Wired), None, false) => {
+            "Leobog Hi75C Pro: Đã cắm USB · Không đọc được mức pin".to_string()
+        }
+        (_, None, true) => "Leobog Hi75C Pro: Đang sạc qua dây USB ⚡".to_string(),
+        (_, None, false) => "Leobog Hi75C Pro: Đang ngủ Zzz / Chưa kết nối".to_string(),
     }
+}
+
+fn local_hhmm() -> String {
+    #[repr(C)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTime);
+    }
+    let mut st = SystemTime {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    format!("{:02}:{:02}", st.hour, st.minute)
+}
+
+fn push_wireless_sample(buf: &mut VecDeque<u8>, pct: Option<u8>) -> Option<u8> {
+    let val = pct?;
+    if buf.len() >= 3 {
+        buf.pop_front();
+    }
+    buf.push_back(val);
+    let mut sorted: Vec<u8> = buf.iter().copied().collect();
+    sorted.sort_unstable();
+    Some(sorted[sorted.len() / 2])
 }
 
 fn ensure_installed_and_autostart() -> bool {
@@ -331,7 +385,7 @@ fn main() {
     }
 
     let (tx_refresh, rx_refresh) = channel::<()>();
-    let (tx_battery, rx_battery) = channel::<(Option<u8>, bool)>();
+    let (tx_battery, rx_battery) = channel::<(Option<u8>, bool, Option<ConnectionKind>)>();
 
     let is_running = Arc::new(AtomicBool::new(true));
     let is_running_worker = Arc::clone(&is_running);
@@ -340,6 +394,7 @@ fn main() {
     thread::spawn(move || {
         let mut reader: Option<KeyboardReader> = None;
         let mut misses = 0;
+        let mut wireless_samples: VecDeque<u8> = VecDeque::with_capacity(3);
 
         while is_running_worker.load(Ordering::SeqCst) {
             if reader.is_none() {
@@ -352,6 +407,7 @@ fn main() {
                 if r.kind() == ConnectionKind::Wireless && KeyboardReader::is_wired_present() {
                     log("Worker: Wired USB detected, switching from Wireless to Wired...");
                     reader = KeyboardReader::open();
+                    wireless_samples.clear();
                     misses = 0;
                 }
             }
@@ -364,7 +420,16 @@ fn main() {
                             reading.mode, reading.percentage, reading.charging
                         ));
                         misses = 0;
-                        let _ = tx_battery.send((reading.percentage, reading.charging));
+                        let pct = match reading.mode {
+                            ConnectionKind::Wireless => {
+                                push_wireless_sample(&mut wireless_samples, reading.percentage)
+                            }
+                            ConnectionKind::Wired => {
+                                wireless_samples.clear();
+                                reading.percentage
+                            }
+                        };
+                        let _ = tx_battery.send((pct, reading.charging, Some(reading.mode)));
                         unsafe {
                             PostThreadMessageW(main_thread_id, WM_UPDATE_BATTERY, 0, 0);
                         }
@@ -379,7 +444,18 @@ fn main() {
                             if let Some(new_r) = &reader {
                                 if let Some(reading) = new_r.query_battery() {
                                     misses = 0;
-                                    let _ = tx_battery.send((reading.percentage, reading.charging));
+                                    let pct = match reading.mode {
+                                        ConnectionKind::Wireless => push_wireless_sample(
+                                            &mut wireless_samples,
+                                            reading.percentage,
+                                        ),
+                                        ConnectionKind::Wired => reading.percentage,
+                                    };
+                                    let _ = tx_battery.send((
+                                        pct,
+                                        reading.charging,
+                                        Some(reading.mode),
+                                    ));
                                     unsafe {
                                         PostThreadMessageW(main_thread_id, WM_UPDATE_BATTERY, 0, 0);
                                     }
@@ -390,7 +466,8 @@ fn main() {
                         }
                         if misses >= 4 || reader.is_none() {
                             reader = None;
-                            let _ = tx_battery.send((None, false));
+                            wireless_samples.clear();
+                            let _ = tx_battery.send((None, false, None));
                             unsafe {
                                 PostThreadMessageW(main_thread_id, WM_UPDATE_BATTERY, 0, 0);
                             }
@@ -399,7 +476,8 @@ fn main() {
                 }
             } else {
                 log("Worker: reader is None");
-                let _ = tx_battery.send((None, false));
+                wireless_samples.clear();
+                let _ = tx_battery.send((None, false, None));
                 unsafe {
                     PostThreadMessageW(main_thread_id, WM_UPDATE_BATTERY, 0, 0);
                 }
@@ -450,6 +528,9 @@ fn main() {
     log("Entering GetMessageW loop...");
     unsafe {
         let mut msg: MSG = zeroed();
+        let mut last_known_pct: Option<u8> = None;
+        let mut last_known_time: Option<String> = None;
+        let mut history: Vec<u8> = Vec::new();
 
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if msg.hwnd.is_null() {
@@ -492,12 +573,22 @@ fn main() {
             }
 
             // Xử lý cập nhật pin từ background worker
-            while let Ok((battery_opt, is_charging)) = rx_battery.try_recv() {
+            while let Ok((battery_opt, is_charging, mode)) = rx_battery.try_recv() {
                 log(&format!(
-                    "Main: Updating indicator, battery={:?}, charging={}",
-                    battery_opt, is_charging
+                    "Main: Updating indicator, mode={:?}, battery={:?}, charging={}",
+                    mode, battery_opt, is_charging
                 ));
-                let tooltip = format_tooltip(battery_opt, is_charging);
+                if let Some(pct) = battery_opt {
+                    last_known_pct = Some(pct);
+                    last_known_time = Some(local_hhmm());
+                    if history.last().copied() != Some(pct) || history.is_empty() {
+                        if history.len() >= 16 {
+                            history.remove(0);
+                        }
+                        history.push(pct);
+                    }
+                }
+                let tooltip = format_tooltip(battery_opt, is_charging, mode);
 
                 if let Some(ref tray) = tray_icon {
                     let icon_sz = GetSystemMetrics(SM_CXSMICON).max(16) as u32;
@@ -510,7 +601,15 @@ fn main() {
                 }
 
                 if let Some(ref mut w) = taskbar_widget {
-                    w.update(battery_opt, is_charging, &tooltip);
+                    w.update(
+                        battery_opt,
+                        is_charging,
+                        mode,
+                        last_known_pct,
+                        last_known_time.clone(),
+                        history.clone(),
+                        &tooltip,
+                    );
                 }
             }
 
