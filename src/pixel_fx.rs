@@ -1,6 +1,5 @@
-//! 1:1 Native Rust port of UX Pilot Labs `effect.js` full-frame WebGL2 radial wave,
-//! pixel-grid landing (`uPitch`), chromatic aberration (`bulged`), and `ln.spark`
-//! with zero-copy cached sprites for 60Hz performance.
+//! 1:1 Native Rust port of Zeron's `apps/zgx/ui/ds/decode.luau` (`GLYPHS`, `cell_hash`,
+//! `decoded`, superellipse `q4` front) + `ln.spark` and cached Kuromi background.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -15,28 +14,40 @@ const SPARK_7X7: [&str; 7] = [
 ];
 
 #[inline]
-pub fn ease_out_cubic(t: f32) -> f32 {
-    let c = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - c).powi(3)
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 #[inline]
-fn hash2(cx: f32, cy: f32) -> f32 {
-    let v = (cx * 12.9898 + cy * 78.233).sin() * 43758.5453;
-    v - v.floor()
+fn glyph(i: u32) -> (u32, u32) {
+    match i {
+        1 => (402653184, 12),
+        2 => (1015808, 0),
+        3 => (139432064, 0),
+        4 => (340083712, 17),
+        5 => (581052977, 17),
+        6 => (35078671, 30),
+        7 => (588727854, 14),
+        8 => (597347886, 14),
+        9 => (368409930, 10),
+        10 => (561700398, 15),
+        _ => (0, 0),
+    }
 }
 
 #[inline]
-fn sample_bgra(src: &[u8], w: i32, h: i32, x: i32, y: i32) -> [f32; 4] {
-    let cx = x.clamp(0, w - 1);
-    let cy = y.clamp(0, h - 1);
-    let idx = ((cy * w + cx) * 4) as usize;
-    [
-        src[idx + 2] as f32 / 255.0,
-        src[idx + 1] as f32 / 255.0,
-        src[idx] as f32 / 255.0,
-        src[idx + 3] as f32 / 255.0,
-    ]
+fn cell_hash(cx: u32, cy: u32) -> f32 {
+    let mut h = cx
+        .wrapping_mul(1664525)
+        .wrapping_add(cy.wrapping_mul(1013904223))
+        .wrapping_add(0x9e3779b9);
+    h ^= h >> 16;
+    h = h.wrapping_mul(2246822519);
+    h ^= h >> 13;
+    h = h.wrapping_mul(3266489917);
+    h ^= h >> 16;
+    (h & 16777215) as f32 / 16777216.0
 }
 
 #[inline]
@@ -109,8 +120,6 @@ fn with_cached_kuromi<F: FnOnce(u32, u32, &[u8])>(src: &image::RgbaImage, target
     }
 }
 
-/// Composites `src` as a smooth 60Hz background watermark on the main flyout page,
-/// clipped inside the flyout's rounded bounds, with smooth 60Hz `ln.spark` twinkle.
 pub fn blit_kuromi_bg_bgra(
     canvas: &mut [u8],
     canvas_w: u32,
@@ -128,8 +137,7 @@ pub fn blit_kuromi_bg_bgra(
     let min_y = (56.0 * scale).round() as i32;
     let max_y = ((flyout_h - 6.0) * scale).round() as i32;
 
-    // Smooth breathing opacity (12% -> 20% @ 60Hz, zero choppy 1px integer jitter)
-    let breath = ((tick as f32 * 0.045).sin() * 0.5 + 0.5);
+    let breath = (tick as f32 * 0.045).sin() * 0.5 + 0.5;
     let base_alpha: u32 = if light { 32 } else { 36 };
     let alpha_mul: u32 = base_alpha + (breath * 18.0).round() as u32;
 
@@ -168,7 +176,6 @@ pub fn blit_kuromi_bg_bgra(
         }
     });
 
-    // Smooth 60Hz UX Pilot pixel-matrix sparkles (`ln.spark`) around Kuromi
     let spark_spots: [(f32, f32, f32); 3] = [
         (flyout_w - 38.0, 176.0, 0.0),
         (flyout_w - 146.0, 214.0, 2.1),
@@ -210,9 +217,9 @@ pub fn blit_kuromi_bg_bgra(
     }
 }
 
-/// 1:1 port of the full-frame GLSL shader in `effect.js` (`aheadOfFront` + `bulged` chromatic split
-/// + white-first pixel-grid landing + glint) applied across the ENTIRE flyout frame from `origin`.
-pub fn render_full_frame_wave_bgra(
+/// 1:1 Native Rust port of Zeron's `apps/zgx/ui/ds/decode.luau` shader across the ENTIRE frame!
+/// `progress` runs `0.0 -> 1.0` (mapped to `r.x = 0.0 -> 2.15`, `band = 0.45`, `ragged = 0.14`).
+pub fn render_zeron_decode_bgra(
     src_bgra: &[u8],
     dst_bgra: &mut [u8],
     width_px: u32,
@@ -221,140 +228,129 @@ pub fn render_full_frame_wave_bgra(
     progress: f32,
     origin_x: f32,
     origin_y: f32,
+    light: bool,
 ) {
     let w = width_px as i32;
     let h = height_px as i32;
-    let t = progress.clamp(0.0, 1.0);
+    let px_size = (2.0 * scale).max(1.0);
+    let cell_w = 6.0 * px_size;
+    let cell_h = 8.0 * px_size;
+    let half_w = w as f32 * 0.5;
+    let half_h = h as f32 * 0.5;
+    let orig_x = origin_x * scale;
+    let orig_y = origin_y * scale;
 
-    // Shader timing & wave parameters matching `effect.js`
-    let u_pitch = (3.0 * scale).round().max(2.0);
-    let pitch_i = u_pitch as i32;
-    let u_target_x = origin_x * scale;
-    let u_target_y = origin_y * scale;
-    let u_reach = 430.0 * scale;
-    let u_front = ease_out_cubic(t) * u_reach;
-    let u_push = (1.0 - t) * 14.0 * scale;
-    let u_swell = 14.0 * scale * (1.0 - t * 0.6);
-    let u_clock = t * 6.0;
-    let u_wave = 0.42;
-    let u_jitter = 0.08;
-    let u_fall = 0.28;
-    let u_since = t * 0.78;
+    // `decode.luau`: band = 0.45, ragged = 0.14, front = 0.0 -> 2.25
+    let front = progress.clamp(0.0, 1.0) * 2.25;
+    let band = 0.45;
+    let ragged = 0.14;
 
-    let cols = (w + pitch_i - 1) / pitch_i;
-    let rows = (h + pitch_i - 1) / pitch_i;
+    let cols = ((w as f32) / cell_w).ceil() as u32;
+    let rows = ((h as f32) / cell_h).ceil() as u32;
 
     for cy in 0..rows {
-        let y0 = cy * pitch_i;
-        let y1 = (y0 + pitch_i).min(h);
-        let mid_y = y0 as f32 + 0.5 * u_pitch;
-
         for cx in 0..cols {
-            let x0 = cx * pitch_i;
-            let x1 = (x0 + pitch_i).min(w);
-            let mid_x = x0 as f32 + 0.5 * u_pitch;
+            let mid_x = (cx as f32 + 0.5) * cell_w;
+            let mid_y = (cy as f32 + 0.5) * cell_h;
+            let sx = (mid_x as i32).clamp(0, w - 1);
+            let sy = (mid_y as i32).clamp(0, h - 1);
+            let s_idx = ((sy * w + sx) * 4) as usize;
+            let at_a = src_bgra[s_idx + 3] as f32 / 255.0;
+            if at_a <= 0.01 {
+                continue;
+            }
+            let at_b = src_bgra[s_idx] as f32 / 255.0;
+            let at_g = src_bgra[s_idx + 1] as f32 / 255.0;
+            let at_r = src_bgra[s_idx + 2] as f32 / 255.0;
 
-            let rel_x = mid_x - u_target_x;
-            let rel_y = mid_y - u_target_y;
-            let r = (rel_x * rel_x + rel_y * rel_y).sqrt().max(0.001);
-            let out_x = rel_x / r;
-            let out_y = rel_y / r;
-            let a = rel_y.atan2(rel_x);
+            let qcx = (mid_x - orig_x).abs() / half_w.max(1.0);
+            let qcy = (mid_y - orig_y).abs() / half_h.max(1.0);
+            let qc4 = qcx.powi(4) + qcy.powi(4);
+            let into = (front - qc4.sqrt().sqrt() + (cell_hash(cx, cy) - 0.5) * ragged) / band;
 
-            // `aheadOfFront` from effect.js
-            let d = r - u_front
-                + u_swell * (0.6 * (2.0 * a + u_clock * 1.15).sin()
-                    + 0.4 * (3.0 * a - u_clock * 1.45 + 1.9).sin());
-            let b = d / if d > 0.0 { 26.0 * scale } else { 40.0 * scale };
-            let denom = (1.0 + b * b) * (1.0 + b * b);
-            let move_x = out_x * u_push / denom;
-            let move_y = out_y * u_push / denom;
-
-            // `reached`, `land`, `k`, `glint` from effect.js
-            let reached = 1.0 - (1.0 - (r / u_reach).clamp(0.0, 1.0)).powf(1.0 / 4.6);
-            let land = u_wave * reached + u_jitter * hash2(cx as f32, cy as f32);
-            let k = (u_since - land) / u_fall;
-
-            let part_x = move_x * 0.55;
-            let part_y = move_y * 0.55;
-            let has_split = (part_x * part_x + part_y * part_y) >= 0.15;
-
-            let k_ease = if k > 0.0 { ease_out_cubic(k) } else { 0.0 };
-            let glint = if k >= 1.0 {
-                (1.0 - (u_since - land - u_fall) / 0.22).max(0.0) * 0.38
+            let glyph_alpha = if cell_hash(cx.wrapping_add(77), cy.wrapping_add(13))
+                < into.clamp(0.0, 1.0).powf(0.7)
+            {
+                smoothstep(0.0, 0.6, into) * (1.0 - smoothstep(1.2, 2.4, into))
             } else {
                 0.0
             };
 
-            for py in y0..y1 {
-                for px in x0..x1 {
+            let mut index = {
+                let luma = at_r * 0.299 + at_g * 0.587 + at_b * 0.114;
+                (((luma * at_a - 0.3) / 0.65).clamp(0.0, 1.0).powf(1.6) * 10.999) as u32
+            };
+            if into < 1.0 {
+                let s = (into.max(0.0) * 12.0) as u32;
+                index = 1 + (cell_hash(cx.wrapping_add(s * 7 + 1), cy.wrapping_add(s)) * 9.999) as u32;
+            }
+            let g = glyph(index);
+
+            let peak = at_r.max(at_g).max(at_b);
+            let t_ink = smoothstep(0.15, 0.5, peak);
+            let (base_ir, base_ig, base_ib) = if light {
+                (0.48, 0.33, 0.77) // Zeron light accent ink
+            } else {
+                (0.80, 0.78, 1.00) // Zeron dark pale lilac ink from decode.luau
+            };
+            let inv_peak = 1.0 / peak.max(0.001);
+            let ink_r = base_ir + (at_r * inv_peak - base_ir) * t_ink;
+            let ink_g = base_ig + (at_g * inv_peak - base_ig) * t_ink;
+            let ink_b = base_ib + (at_b * inv_peak - base_ib) * t_ink;
+
+            let x0 = (cx as f32 * cell_w).floor() as i32;
+            let y0 = (cy as f32 * cell_h).floor() as i32;
+            let x1 = ((cx as f32 + 1.0) * cell_w).ceil() as i32;
+            let y1 = ((cy as f32 + 1.0) * cell_h).ceil() as i32;
+
+            for py in y0.max(0)..y1.min(h) {
+                let qy = (py as f32 - orig_y).abs() / half_h.max(1.0);
+                let qy4 = qy.powi(4);
+                let fp_y = (((py as f32 - cy as f32 * cell_h) / px_size).floor().max(0.0)) as u32;
+
+                for px in x0.max(0)..x1.min(w) {
                     let idx = ((py * w + px) * 4) as usize;
-                    let orig_a = src_bgra[idx + 3];
-                    if orig_a == 0 {
+                    let own_a = src_bgra[idx + 3] as f32 / 255.0;
+                    if own_a <= 0.001 {
                         continue;
                     }
-                    if k <= 0.0 {
-                        continue;
-                    }
+                    let qx = (px as f32 - orig_x).abs() / half_w.max(1.0);
+                    let behind = (front - (qx.powi(4) + qy4).sqrt().sqrt()) / band;
 
-                    let sx = px as f32 - move_x;
-                    let sy = py as f32 - move_y;
+                    let shown = smoothstep(0.35, 1.35, behind);
+                    let clean = smoothstep(1.2, 2.4, behind);
 
-                    let (mut cr, mut cg, mut cb, ca) = if !has_split {
-                        let c = sample_bgra(src_bgra, w, h, sx.round() as i32, sy.round() as i32);
-                        (c[0], c[1], c[2], c[3])
+                    let fp_x = (((px as f32 - cx as f32 * cell_w) / px_size).floor().max(0.0)) as u32;
+                    let lit = if fp_x < 5 && fp_y < 7 {
+                        let bits = if fp_y < 6 { g.0 >> (fp_y * 5) } else { g.1 };
+                        ((bits >> (4 - fp_x)) & 1) as f32
                     } else {
-                        let a_s = sample_bgra(
-                            src_bgra,
-                            w,
-                            h,
-                            (sx - part_x).round() as i32,
-                            (sy - part_y).round() as i32,
-                        );
-                        let b_s = sample_bgra(
-                            src_bgra,
-                            w,
-                            h,
-                            (sx - part_x / 3.0).round() as i32,
-                            (sy - part_y / 3.0).round() as i32,
-                        );
-                        let c_s = sample_bgra(
-                            src_bgra,
-                            w,
-                            h,
-                            (sx + part_x / 3.0).round() as i32,
-                            (sy + part_y / 3.0).round() as i32,
-                        );
-                        let d_s = sample_bgra(
-                            src_bgra,
-                            w,
-                            h,
-                            (sx + part_x).round() as i32,
-                            (sy + part_y).round() as i32,
-                        );
-                        let r_c = a_s[0] * 0.55 + b_s[0] * 0.35 + c_s[0] * 0.10;
-                        let g_c = a_s[1] * 0.05 + b_s[1] * 0.45 + c_s[1] * 0.45 + d_s[1] * 0.05;
-                        let b_c = b_s[2] * 0.10 + c_s[2] * 0.35 + d_s[2] * 0.55;
-                        let a_c = (a_s[3] + d_s[3]) * 0.2 + (b_s[3] + c_s[3]) * 0.3;
-                        (r_c, g_c, b_c, a_c)
+                        0.0
                     };
 
-                    // White-first landing + glint flash from `effect.js`
-                    cr = 1.0 + (cr - 1.0) * k_ease;
-                    cg = 1.0 + (cg - 1.0) * k_ease;
-                    cb = 1.0 + (cb - 1.0) * k_ease;
-                    if glint > 0.0 {
-                        cr += (1.0 - cr) * glint;
-                        cg += (1.0 - cg) * glint;
-                        cb += (1.0 - cb) * glint;
+                    let k = lit * glyph_alpha * (1.0 - 0.35 * shown);
+                    let pa = own_a * shown;
+                    let a = (k + pa * (1.0 - k)).clamp(0.0, 1.0);
+                    if a <= 0.001 {
+                        dst_bgra[idx] = 0;
+                        dst_bgra[idx + 1] = 0;
+                        dst_bgra[idx + 2] = 0;
+                        dst_bgra[idx + 3] = 0;
+                        continue;
                     }
+                    let pr_mul = 0.88 + 0.12 * clean;
+                    let own_b = (src_bgra[idx] as f32 / (own_a * 255.0)) * pr_mul;
+                    let own_g = (src_bgra[idx + 1] as f32 / (own_a * 255.0)) * pr_mul;
+                    let own_r = (src_bgra[idx + 2] as f32 / (own_a * 255.0)) * pr_mul;
 
-                    let alpha = (orig_a as f32 / 255.0).min(ca) * (0.45 + 0.55 * k.min(1.0));
-                    let a_u8 = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    dst_bgra[idx + 2] = (cr.clamp(0.0, 1.0) * a_u8 as f32).round() as u8;
-                    dst_bgra[idx + 1] = (cg.clamp(0.0, 1.0) * a_u8 as f32).round() as u8;
-                    dst_bgra[idx] = (cb.clamp(0.0, 1.0) * a_u8 as f32).round() as u8;
-                    dst_bgra[idx + 3] = a_u8;
+                    let out_r = (ink_r * k + own_r * pa * (1.0 - k)).clamp(0.0, 1.0);
+                    let out_g = (ink_g * k + own_g * pa * (1.0 - k)).clamp(0.0, 1.0);
+                    let out_b = (ink_b * k + own_b * pa * (1.0 - k)).clamp(0.0, 1.0);
+
+                    dst_bgra[idx + 2] = (out_r * 255.0).round() as u8;
+                    dst_bgra[idx + 1] = (out_g * 255.0).round() as u8;
+                    dst_bgra[idx] = (out_b * 255.0).round() as u8;
+                    dst_bgra[idx + 3] = (a * 255.0).round() as u8;
                 }
             }
         }
