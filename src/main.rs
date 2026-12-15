@@ -87,13 +87,33 @@ fn recent_logs(max_lines: usize) -> String {
     guard.iter().skip(start).cloned().collect::<Vec<_>>().join("\n")
 }
 
-fn show_debug_report() {
-    use winapi::um::winuser::{MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_TOPMOST};
+fn wrap_lines(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for para in text.lines() {
+        let mut cur = String::new();
+        for word in para.split_whitespace() {
+            if cur.is_empty() {
+                cur.push_str(word);
+            } else if cur.chars().count() + 1 + word.chars().count() <= max_chars {
+                cur.push(' ');
+                cur.push_str(word);
+            } else {
+                lines.push(cur);
+                cur = word.to_string();
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    lines
+}
+
+fn build_debug_view() -> flyout::FlyoutView {
     let hid_summary = hid::diagnose_hid_summary();
-    let logs_tail = recent_logs(10);
+    let logs_tail = recent_logs(6);
     let logs_full = recent_logs(60);
 
-    let mut log_file_note = String::new();
     if let Ok(exe) = env::current_exe() {
         let log_path = exe.with_file_name("debug.log");
         let content = format!(
@@ -102,29 +122,23 @@ fn show_debug_report() {
             hid_summary,
             logs_full
         );
-        if std::fs::write(&log_path, &content).is_ok() {
-            log_file_note = format!("\nĐã lưu log tại:\n{}", log_path.display());
-        }
+        let _ = std::fs::write(&log_path, &content);
     }
 
-    let report = format!(
-        "Phiên bản: v{}\n\n{}\n--- Log gần nhất ---\n{}{}",
+    let raw_log = format!(
+        "Phiên bản: v{}\n\n{}\n--- Log gần nhất ---\n{}",
         updater::APP_VERSION,
         hid_summary,
-        logs_tail,
-        log_file_note
+        logs_full
     );
-    let wide_msg: Vec<u16> = report.encode_utf16().chain(std::iter::once(0)).collect();
-    let wide_title: Vec<u16> = "Chẩn đoán kết nối — Leobog Hi75C Pro\0"
-        .encode_utf16()
-        .collect();
-    unsafe {
-        MessageBoxW(
-            null_mut(),
-            wide_msg.as_ptr(),
-            wide_title.as_ptr(),
-            MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
-        );
+    let mut lines: Vec<String> = hid_summary.lines().map(|s| s.to_string()).collect();
+    lines.push("--- Log gần nhất ---".to_string());
+    lines.extend(logs_tail.lines().map(|s| s.to_string()));
+
+    flyout::FlyoutView::Diagnostics {
+        lines,
+        raw_log,
+        copied: false,
     }
 }
 
@@ -531,6 +545,7 @@ fn main() {
         let mut last_known_pct: Option<u8> = None;
         let mut last_known_time: Option<String> = None;
         let mut history: Vec<u8> = Vec::new();
+        let (tx_flyout_view, rx_flyout_view) = channel::<flyout::FlyoutView>();
 
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if msg.hwnd.is_null() {
@@ -542,20 +557,60 @@ fn main() {
                         toggle_autostart();
                     }
                     WM_WIDGET_CHECK_UPDATE => {
+                        let tx_v = tx_flyout_view.clone();
                         thread::spawn(move || {
-                            if updater::check_and_apply_update(true) {
-                                PostThreadMessageW(main_thread_id, WM_WIDGET_QUIT, 0, 0);
+                            match updater::check_and_apply_update_outcome(true) {
+                                updater::UpdateOutcome::Applied => {
+                                    PostThreadMessageW(main_thread_id, WM_WIDGET_QUIT, 0, 0);
+                                }
+                                updater::UpdateOutcome::UpToDate(v) => {
+                                    let _ = tx_v.send(flyout::FlyoutView::Notice {
+                                        title: "Đã là bản mới nhất".to_string(),
+                                        lines: vec![format!("Bạn đang dùng phiên bản v{}!", v)],
+                                        is_error: false,
+                                        url: None,
+                                    });
+                                    PostThreadMessageW(main_thread_id, WM_UPDATE_BATTERY, 0, 0);
+                                }
+                                updater::UpdateOutcome::Busy => {
+                                    let _ = tx_v.send(flyout::FlyoutView::Notice {
+                                        title: "Đang kiểm tra...".to_string(),
+                                        lines: vec!["Đang tải bản cập nhật, vui lòng đợi.".to_string()],
+                                        is_error: false,
+                                        url: None,
+                                    });
+                                    PostThreadMessageW(main_thread_id, WM_UPDATE_BATTERY, 0, 0);
+                                }
+                                updater::UpdateOutcome::Error { msg, url } => {
+                                    let _ = tx_v.send(flyout::FlyoutView::Notice {
+                                        title: "Lỗi cập nhật".to_string(),
+                                        lines: wrap_lines(&msg, 42),
+                                        is_error: true,
+                                        url,
+                                    });
+                                    PostThreadMessageW(main_thread_id, WM_UPDATE_BATTERY, 0, 0);
+                                }
                             }
                         });
                     }
                     WM_WIDGET_DEBUG => {
-                        thread::spawn(show_debug_report);
+                        let tx_v = tx_flyout_view.clone();
+                        thread::spawn(move || {
+                            let _ = tx_v.send(build_debug_view());
+                            PostThreadMessageW(main_thread_id, WM_UPDATE_BATTERY, 0, 0);
+                        });
                     }
                     WM_WIDGET_QUIT => {
                         log("User clicked Quit from widget, posting WM_QUIT");
                         PostQuitMessage(0);
                     }
                     _ => {}
+                }
+            }
+
+            while let Ok(view) = rx_flyout_view.try_recv() {
+                if let Some(ref w) = taskbar_widget {
+                    w.set_flyout_view(view);
                 }
             }
 

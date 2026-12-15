@@ -12,9 +12,10 @@ use winapi::um::wingdi::{
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
 };
 use winapi::um::winuser::{
-    CreateWindowExW, DefWindowProcW, GetDC, GetDpiForWindow, GetMonitorInfoW, GetWindowLongPtrW,
-    GetWindowRect, IsWindowVisible, LoadCursorW, MonitorFromWindow, PostThreadMessageW,
-    RegisterClassExW, ReleaseDC, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CloseClipboard, CreateWindowExW, DefWindowProcW, EmptyClipboard, GetDC, GetDpiForWindow,
+    GetMonitorInfoW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, LoadCursorW,
+    MonitorFromWindow, OpenClipboard, PostThreadMessageW, RegisterClassExW, ReleaseDC,
+    SetClipboardData, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TrackMouseEvent, UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TME_LEAVE, TRACKMOUSEEVENT, ULW_ALPHA, VK_ESCAPE,
@@ -33,6 +34,25 @@ pub enum FlyoutAction {
     CheckUpdate,
     Debug,
     Quit,
+    Back,
+    CopyLog,
+    OpenUrl,
+}
+
+#[derive(Clone)]
+pub enum FlyoutView {
+    Main,
+    Diagnostics {
+        lines: Vec<String>,
+        raw_log: String,
+        copied: bool,
+    },
+    Notice {
+        title: String,
+        lines: Vec<String>,
+        is_error: bool,
+        url: Option<String>,
+    },
 }
 
 #[derive(Clone)]
@@ -55,7 +75,7 @@ struct HitRect {
     action: FlyoutAction,
 }
 
-const HIT_ZONES: [HitRect; 6] = [
+const MAIN_HITS: [HitRect; 6] = [
     HitRect { x: 16.0, y: 236.0, w: 138.0, h: 34.0, action: FlyoutAction::ToggleKuromi },
     HitRect { x: 162.0, y: 236.0, w: 138.0, h: 34.0, action: FlyoutAction::ToggleAutostart },
     HitRect { x: 16.0, y: 278.0, w: 138.0, h: 32.0, action: FlyoutAction::Refresh },
@@ -64,11 +84,26 @@ const HIT_ZONES: [HitRect; 6] = [
     HitRect { x: 162.0, y: 316.0, w: 138.0, h: 32.0, action: FlyoutAction::Quit },
 ];
 
+const SUB_HITS_TWO: [HitRect; 2] = [
+    HitRect { x: 16.0, y: 316.0, w: 138.0, h: 32.0, action: FlyoutAction::Back },
+    HitRect { x: 162.0, y: 316.0, w: 138.0, h: 32.0, action: FlyoutAction::CopyLog },
+];
+
+const SUB_HITS_URL: [HitRect; 2] = [
+    HitRect { x: 16.0, y: 316.0, w: 138.0, h: 32.0, action: FlyoutAction::Back },
+    HitRect { x: 162.0, y: 316.0, w: 138.0, h: 32.0, action: FlyoutAction::OpenUrl },
+];
+
+const SUB_HITS_BACK_ONLY: [HitRect; 1] = [
+    HitRect { x: 16.0, y: 316.0, w: 284.0, h: 32.0, action: FlyoutAction::Back },
+];
+
 struct FlyoutState {
     hwnd: HWND,
     main_thread_id: u32,
     widget_hwnd: HWND,
     snapshot: FlyoutSnapshot,
+    view: FlyoutView,
     hovered: Option<FlyoutAction>,
     tracking_leave: bool,
     scale: f32,
@@ -79,6 +114,45 @@ struct FlyoutState {
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn copy_to_clipboard(text: &str) -> bool {
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * 2;
+        let hmem = winapi::um::winbase::GlobalAlloc(0x0002, bytes);
+        if hmem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = winapi::um::winbase::GlobalLock(hmem);
+        if !ptr.is_null() {
+            copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, bytes);
+            winapi::um::winbase::GlobalUnlock(hmem);
+            SetClipboardData(13, hmem); // CF_UNICODETEXT = 13
+        }
+        CloseClipboard();
+        true
+    }
 }
 
 pub fn create_flyout(
@@ -111,6 +185,7 @@ pub fn create_flyout(
             main_thread_id,
             widget_hwnd,
             snapshot,
+            view: FlyoutView::Main,
             hovered: None,
             tracking_leave: false,
             scale: 1.0,
@@ -154,6 +229,24 @@ pub unsafe fn update_flyout_snapshot(flyout_hwnd: HWND, snapshot: FlyoutSnapshot
         }
         let state = &mut *ptr;
         state.snapshot = snapshot;
+        if IsWindowVisible(flyout_hwnd) != 0 && matches!(state.view, FlyoutView::Main) {
+            render_flyout(state);
+        }
+    }
+}
+
+pub unsafe fn set_flyout_view(flyout_hwnd: HWND, view: FlyoutView) {
+    if flyout_hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(flyout_hwnd, GWLP_USERDATA) as *mut FlyoutState;
+        if ptr.is_null() {
+            return;
+        }
+        let state = &mut *ptr;
+        state.view = view;
+        state.hovered = None;
         if IsWindowVisible(flyout_hwnd) != 0 {
             render_flyout(state);
         }
@@ -171,6 +264,8 @@ pub unsafe fn toggle_flyout(flyout_hwnd: HWND, widget_hwnd: HWND, snapshot: Flyo
         }
         let state = &mut *ptr;
         state.snapshot = snapshot;
+        state.view = FlyoutView::Main;
+        state.hovered = None;
 
         if IsWindowVisible(flyout_hwnd) != 0 {
             ShowWindow(flyout_hwnd, SW_HIDE);
@@ -223,7 +318,7 @@ unsafe fn render_flyout(state: &FlyoutState) {
     let scale = state.scale.max(1.0);
     let width_px = state.width_px.max(1) as u32;
     let height_px = state.height_px.max(1) as u32;
-    let svg = build_flyout_svg(&state.snapshot, state.hovered);
+    let svg = build_flyout_svg(&state.snapshot, &state.view, state.hovered);
 
     let mut opt = Options::default();
     opt.fontdb = get_font_db();
@@ -295,15 +390,19 @@ unsafe fn render_flyout(state: &FlyoutState) {
     }
 }
 
-fn build_flyout_svg(s: &FlyoutSnapshot, hovered: Option<FlyoutAction>) -> String {
+fn build_flyout_svg(
+    s: &FlyoutSnapshot,
+    view: &FlyoutView,
+    hovered: Option<FlyoutAction>,
+) -> String {
     let light = is_light_theme();
     let (bg_top, bg_bot, border, card_fill, card_border, text_pri, text_sec, btn_bg, btn_hover) =
         if light {
             (
-                "rgba(248,249,252,0.94)",
-                "rgba(238,241,247,0.94)",
+                "rgba(248,249,252,0.95)",
+                "rgba(238,241,247,0.95)",
                 "rgba(15,23,42,0.12)",
-                "rgba(255,255,255,0.84)",
+                "rgba(255,255,255,0.86)",
                 "rgba(15,23,42,0.08)",
                 "#0F172A",
                 "#64748B",
@@ -312,8 +411,8 @@ fn build_flyout_svg(s: &FlyoutSnapshot, hovered: Option<FlyoutAction>) -> String
             )
         } else {
             (
-                "rgba(24,24,30,0.93)",
-                "rgba(16,16,21,0.95)",
+                "rgba(24,24,30,0.94)",
+                "rgba(16,16,21,0.96)",
                 "rgba(255,255,255,0.14)",
                 "rgba(255,255,255,0.055)",
                 "rgba(255,255,255,0.09)",
@@ -330,11 +429,6 @@ fn build_flyout_svg(s: &FlyoutSnapshot, hovered: Option<FlyoutAction>) -> String
         None => ("Chưa kết nối", "rgba(148,163,184,0.18)", "#94A3B8"),
     };
 
-    let pct_str = match s.battery {
-        Some(p) => format!("{}%", p),
-        None => "--%".to_string(),
-    };
-
     let (accent_a, accent_b) = if s.charging {
         ("#C084FC", "#EC4899")
     } else if let Some(p) = s.battery {
@@ -349,91 +443,6 @@ fn build_flyout_svg(s: &FlyoutSnapshot, hovered: Option<FlyoutAction>) -> String
         ("#64748B", "#475569")
     };
 
-    let status_line = match (s.mode, s.battery, s.charging) {
-        (Some(ConnectionKind::Wired), Some(_), true) => "Đã cắm USB · Đang sạc",
-        (Some(ConnectionKind::Wired), Some(_), false) => "Đã cắm USB · Pin đầy / ổn định",
-        (Some(ConnectionKind::Wired), None, true) => "Đã cắm USB · Đang sạc (chưa đọc %)",
-        (Some(ConnectionKind::Wired), None, false) => "Đã cắm USB · Không đọc được %",
-        (Some(ConnectionKind::Wireless), Some(_), true) => "2.4G · Đang sạc qua nguồn ngoài",
-        (Some(ConnectionKind::Wireless), Some(_), false) => "Đang hoạt động bình thường",
-        (Some(ConnectionKind::Wireless), None, _) => "2.4G · Chưa có phản hồi pin",
-        (None, _, _) => "Bàn phím đang ngủ hoặc đã tắt",
-    };
-
-    let sub_line = if s.battery.is_none() {
-        match (s.last_known_pct, &s.last_known_time) {
-            (Some(p), Some(t)) => format!("Lần đọc cuối: {}% lúc {}", p, t),
-            (Some(p), None) => format!("Lần đọc cuối: {}%", p),
-            _ => "Chưa có dữ liệu pin trong phiên này".to_string(),
-        }
-    } else {
-        match &s.last_known_time {
-            Some(t) => format!("Cập nhật gần nhất: {}", t),
-            None => "Đọc trực tiếp qua HID".to_string(),
-        }
-    };
-
-    let bar_fill_w = match s.battery {
-        Some(p) => (260.0 * (p.min(100) as f32 / 100.0)).max(8.0),
-        None => 0.0,
-    };
-
-    // Sparkline (x=28..288, y=188..214)
-    let spark_svg = if s.history.len() >= 2 {
-        let count = s.history.len();
-        let dx = 260.0 / (count - 1) as f32;
-        let pts: Vec<String> = s
-            .history
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| {
-                let x = 28.0 + i as f32 * dx;
-                let y = 212.0 - (v.min(100) as f32 / 100.0) * 24.0;
-                format!("{:.1},{:.1}", x, y)
-            })
-            .collect();
-        let poly = pts.join(" ");
-        format!(
-            r##"<polyline points="{}" fill="none" stroke="{}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />"##,
-            poly, accent_a
-        )
-    } else {
-        r##"<line x1="28" y1="202" x2="288" y2="202" stroke="rgba(148,163,184,0.28)" stroke-width="1.2" stroke-dasharray="4 4" />"##.to_string()
-    };
-
-    let hist_caption = if s.history.is_empty() {
-        "Đang thu thập mẫu".to_string()
-    } else {
-        format!("{} mẫu gần nhất", s.history.len())
-    };
-
-    let render_toggle = |hr: &HitRect, label: &str, on: bool| -> String {
-        let bg = if hovered == Some(hr.action) { btn_hover } else { btn_bg };
-        let sw_bg = if on { accent_a } else { "rgba(148,163,184,0.35)" };
-        let knob_x = if on { hr.x + hr.w - 20.0 } else { hr.x + hr.w - 32.0 };
-        format!(
-            r##"<rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="10" fill="{bg}" stroke="{cb}" stroke-width="1" />
-               <text x="{tx:.1}" y="{ty:.1}" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.5" font-weight="500" fill="{tp}">{label}</text>
-               <rect x="{sx:.1}" y="{sy:.1}" width="26" height="14" rx="7" fill="{sw_bg}" />
-               <circle cx="{kx:.1}" cy="{ky:.1}" r="5" fill="#FFFFFF" />"##,
-            x = hr.x,
-            y = hr.y,
-            w = hr.w,
-            h = hr.h,
-            bg = bg,
-            cb = card_border,
-            tx = hr.x + 11.0,
-            ty = hr.y + 21.0,
-            tp = text_pri,
-            label = label,
-            sx = hr.x + hr.w - 38.0,
-            sy = hr.y + 10.0,
-            sw_bg = sw_bg,
-            kx = knob_x,
-            ky = hr.y + 17.0,
-        )
-    };
-
     let render_btn = |hr: &HitRect, label: &str, danger: bool| -> String {
         let is_hov = hovered == Some(hr.action);
         let bg = if is_hov && danger {
@@ -443,7 +452,13 @@ fn build_flyout_svg(s: &FlyoutSnapshot, hovered: Option<FlyoutAction>) -> String
         } else {
             btn_bg
         };
-        let fg = if danger && is_hov { "#FCA5A5" } else if danger { "#F87171" } else { text_pri };
+        let fg = if danger && is_hov {
+            "#FCA5A5"
+        } else if danger {
+            "#F87171"
+        } else {
+            text_pri
+        };
         format!(
             r##"<rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="10" fill="{bg}" stroke="{cb}" stroke-width="1" />
                <text x="{cx:.1}" y="{cy:.1}" text-anchor="middle" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.8" font-weight="600" fill="{fg}">{label}</text>"##,
@@ -456,22 +471,194 @@ fn build_flyout_svg(s: &FlyoutSnapshot, hovered: Option<FlyoutAction>) -> String
             cx = hr.x + hr.w / 2.0,
             cy = hr.y + 20.0,
             fg = fg,
-            label = label,
+            label = xml_escape(label),
         )
     };
 
-    let toggles = format!(
-        "{}\n{}",
-        render_toggle(&HIT_ZONES[0], "Hiện Kuromi", s.show_kuromi),
-        render_toggle(&HIT_ZONES[1], "Khởi động Win", s.autostart),
-    );
-    let buttons = format!(
-        "{}\n{}\n{}\n{}",
-        render_btn(&HIT_ZONES[2], "Làm mới", false),
-        render_btn(&HIT_ZONES[3], &format!("Cập nhật (v{})", crate::updater::APP_VERSION), false),
-        render_btn(&HIT_ZONES[4], "Chẩn đoán &amp; Log", false),
-        render_btn(&HIT_ZONES[5], "Thoát", true),
-    );
+    let body_svg = match view {
+        FlyoutView::Main => {
+            let pct_str = match s.battery {
+                Some(p) => format!("{}%", p),
+                None => "--%".to_string(),
+            };
+            let status_line = match (s.mode, s.battery, s.charging) {
+                (Some(ConnectionKind::Wired), Some(_), true) => "Đã cắm USB · Đang sạc",
+                (Some(ConnectionKind::Wired), Some(_), false) => "Đã cắm USB · Pin ổn định",
+                (Some(ConnectionKind::Wired), None, true) => "Đã cắm USB · Đang sạc",
+                (Some(ConnectionKind::Wired), None, false) => "Đã cắm USB · Không đọc được %",
+                (Some(ConnectionKind::Wireless), Some(_), true) => "2.4G · Đang sạc nguồn ngoài",
+                (Some(ConnectionKind::Wireless), Some(_), false) => "Đang hoạt động bình thường",
+                (Some(ConnectionKind::Wireless), None, _) => "2.4G · Chưa có phản hồi pin",
+                (None, _, _) => "Bàn phím đang ngủ hoặc đã tắt",
+            };
+            let sub_line = if s.battery.is_none() {
+                match (s.last_known_pct, &s.last_known_time) {
+                    (Some(p), Some(t)) => format!("Lần đọc cuối: {}% lúc {}", p, t),
+                    (Some(p), None) => format!("Lần đọc cuối: {}%", p),
+                    _ => "Chưa có dữ liệu pin trong phiên này".to_string(),
+                }
+            } else {
+                match &s.last_known_time {
+                    Some(t) => format!("Cập nhật gần nhất: {}", t),
+                    None => "Đọc trực tiếp qua HID".to_string(),
+                }
+            };
+            let bar_fill_w = match s.battery {
+                Some(p) => (260.0 * (p.min(100) as f32 / 100.0)).max(8.0),
+                None => 0.0,
+            };
+            let spark_svg = if s.history.len() >= 2 {
+                let count = s.history.len();
+                let dx = 260.0 / (count - 1) as f32;
+                let pts: Vec<String> = s
+                    .history
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        let x = 28.0 + i as f32 * dx;
+                        let y = 212.0 - (v.min(100) as f32 / 100.0) * 24.0;
+                        format!("{:.1},{:.1}", x, y)
+                    })
+                    .collect();
+                format!(
+                    r##"<polyline points="{}" fill="none" stroke="{}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />"##,
+                    pts.join(" "),
+                    accent_a
+                )
+            } else {
+                r##"<line x1="28" y1="202" x2="288" y2="202" stroke="rgba(148,163,184,0.28)" stroke-width="1.2" stroke-dasharray="4 4" />"##.to_string()
+            };
+            let hist_caption = if s.history.is_empty() {
+                "Đang thu thập mẫu".to_string()
+            } else {
+                format!("{} mẫu gần nhất", s.history.len())
+            };
+            let render_toggle = |hr: &HitRect, label: &str, on: bool| -> String {
+                let bg = if hovered == Some(hr.action) { btn_hover } else { btn_bg };
+                let sw_bg = if on { accent_a } else { "rgba(148,163,184,0.35)" };
+                let knob_x = if on { hr.x + hr.w - 20.0 } else { hr.x + hr.w - 32.0 };
+                format!(
+                    r##"<rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="10" fill="{bg}" stroke="{cb}" stroke-width="1" />
+                       <text x="{tx:.1}" y="{ty:.1}" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.5" font-weight="500" fill="{tp}">{label}</text>
+                       <rect x="{sx:.1}" y="{sy:.1}" width="26" height="14" rx="7" fill="{sw_bg}" />
+                       <circle cx="{kx:.1}" cy="{ky:.1}" r="5" fill="#FFFFFF" />"##,
+                    x = hr.x,
+                    y = hr.y,
+                    w = hr.w,
+                    h = hr.h,
+                    bg = bg,
+                    cb = card_border,
+                    tx = hr.x + 11.0,
+                    ty = hr.y + 21.0,
+                    tp = text_pri,
+                    label = xml_escape(label),
+                    sx = hr.x + hr.w - 38.0,
+                    sy = hr.y + 10.0,
+                    sw_bg = sw_bg,
+                    kx = knob_x,
+                    ky = hr.y + 17.0,
+                )
+            };
+
+            format!(
+                r##"<rect x="16" y="60" width="284" height="94" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
+                <text x="28" y="102" font-family="Segoe UI Variable Display, Segoe UI, sans-serif" font-size="30" font-weight="700" fill="{text_pri}">{pct_str}</text>
+                <text x="108" y="88" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="12" font-weight="600" fill="{text_pri}">{status_line}</text>
+                <text x="108" y="106" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.8" fill="{text_sec}">{sub_line}</text>
+                <rect x="28" y="126" width="260" height="10" rx="5" fill="rgba(148,163,184,0.22)" />
+                <rect x="28" y="126" width="{bar_fill_w:.1}" height="10" rx="5" fill="url(#barGrad)" />
+
+                <rect x="16" y="162" width="284" height="64" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
+                <text x="28" y="180" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11" font-weight="600" fill="{text_pri}">Lịch sử mức pin</text>
+                <text x="288" y="180" text-anchor="end" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.5" fill="{text_sec}">{hist_caption}</text>
+                {spark_svg}
+                {t0}
+                {t1}
+                {b0}
+                {b1}
+                {b2}
+                {b3}"##,
+                card_fill = card_fill,
+                card_border = card_border,
+                text_pri = text_pri,
+                text_sec = text_sec,
+                pct_str = pct_str,
+                status_line = xml_escape(status_line),
+                sub_line = xml_escape(&sub_line),
+                bar_fill_w = bar_fill_w,
+                hist_caption = xml_escape(&hist_caption),
+                spark_svg = spark_svg,
+                t0 = render_toggle(&MAIN_HITS[0], "Hiện Kuromi", s.show_kuromi),
+                t1 = render_toggle(&MAIN_HITS[1], "Khởi động Win", s.autostart),
+                b0 = render_btn(&MAIN_HITS[2], "Làm mới", false),
+                b1 = render_btn(&MAIN_HITS[3], &format!("Cập nhật (v{})", crate::updater::APP_VERSION), false),
+                b2 = render_btn(&MAIN_HITS[4], "Chẩn đoán & Log", false),
+                b3 = render_btn(&MAIN_HITS[5], "Thoát", true),
+            )
+        }
+        FlyoutView::Diagnostics { lines, copied, .. } => {
+            let mut rows = String::new();
+            for (idx, line) in lines.iter().take(13).enumerate() {
+                let y = 96.0 + idx as f32 * 16.0;
+                let trimmed: String = line.chars().take(46).collect();
+                rows.push_str(&format!(
+                    r##"<text x="26" y="{y:.1}" font-family="Consolas, Segoe UI Variable Text, monospace" font-size="10" fill="{text_sec}">{txt}</text>"##,
+                    y = y,
+                    text_sec = text_sec,
+                    txt = xml_escape(&trimmed),
+                ));
+            }
+            let copy_lbl = if *copied { "Đã copy!" } else { "Copy Log" };
+            format!(
+                r##"<rect x="16" y="60" width="284" height="248" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
+                <text x="26" y="79" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="12" font-weight="700" fill="{text_pri}">Chẩn đoán kết nối &amp; Log</text>
+                {rows}
+                {b_back}
+                {b_copy}"##,
+                card_fill = card_fill,
+                card_border = card_border,
+                text_pri = text_pri,
+                rows = rows,
+                b_back = render_btn(&SUB_HITS_TWO[0], "Quay lại", false),
+                b_copy = render_btn(&SUB_HITS_TWO[1], copy_lbl, false),
+            )
+        }
+        FlyoutView::Notice { title, lines, is_error, url } => {
+            let title_col = if *is_error { "#F87171" } else { accent_a };
+            let mut rows = String::new();
+            for (idx, line) in lines.iter().take(8).enumerate() {
+                let y = 112.0 + idx as f32 * 20.0;
+                let trimmed: String = line.chars().take(44).collect();
+                rows.push_str(&format!(
+                    r##"<text x="28" y="{y:.1}" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.5" fill="{text_pri}">{txt}</text>"##,
+                    y = y,
+                    text_pri = text_pri,
+                    txt = xml_escape(&trimmed),
+                ));
+            }
+            let footer = if url.is_some() {
+                format!(
+                    "{}\n{}",
+                    render_btn(&SUB_HITS_URL[0], "Quay lại", false),
+                    render_btn(&SUB_HITS_URL[1], "Mở link tải", false),
+                )
+            } else {
+                render_btn(&SUB_HITS_BACK_ONLY[0], "Quay lại", false)
+            };
+            format!(
+                r##"<rect x="16" y="60" width="284" height="248" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
+                <text x="28" y="86" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="13" font-weight="700" fill="{title_col}">{title}</text>
+                {rows}
+                {footer}"##,
+                card_fill = card_fill,
+                card_border = card_border,
+                title_col = title_col,
+                title = xml_escape(title),
+                rows = rows,
+                footer = footer,
+            )
+        }
+    };
 
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">
@@ -485,33 +672,12 @@ fn build_flyout_svg(s: &FlyoutSnapshot, hovered: Option<FlyoutAction>) -> String
                     <stop offset="100%" stop-color="{accent_b}" />
                 </linearGradient>
             </defs>
-            <!-- Outer Liquid Glass card -->
             <rect x="1" y="1" width="{cw}" height="{ch}" rx="18" fill="url(#glassBg)" stroke="{border}" stroke-width="1.2" />
-
-            <!-- Header -->
             <text x="18" y="31" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="14" font-weight="700" fill="{text_pri}">Leobog Hi75C Pro</text>
             <text x="18" y="47" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11" fill="{text_sec}">Kuromi Edition · v{ver}</text>
             <rect x="206" y="19" width="94" height="22" rx="11" fill="{mode_bg}" />
             <text x="253" y="33.5" text-anchor="middle" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.8" font-weight="600" fill="{mode_fg}">{mode_label}</text>
-
-            <!-- Hero Battery Card -->
-            <rect x="16" y="60" width="284" height="94" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
-            <text x="28" y="102" font-family="Segoe UI Variable Display, Segoe UI, sans-serif" font-size="30" font-weight="700" fill="{text_pri}">{pct_str}</text>
-            <text x="108" y="88" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="12" font-weight="600" fill="{text_pri}">{status_line}</text>
-            <text x="108" y="106" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.8" fill="{text_sec}">{sub_line}</text>
-
-            <!-- Progress bar -->
-            <rect x="28" y="126" width="260" height="10" rx="5" fill="rgba(148,163,184,0.22)" />
-            <rect x="28" y="126" width="{bar_fill_w:.1}" height="10" rx="5" fill="url(#barGrad)" />
-
-            <!-- History Sparkline Card -->
-            <rect x="16" y="162" width="284" height="64" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
-            <text x="28" y="180" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11" font-weight="600" fill="{text_pri}">Lịch sử mức pin</text>
-            <text x="288" y="180" text-anchor="end" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.5" fill="{text_sec}">{hist_caption}</text>
-            {spark_svg}
-
-            {toggles}
-            {buttons}
+            {body_svg}
         </svg>"##,
         w = FLYOUT_W,
         h = FLYOUT_H,
@@ -520,31 +686,33 @@ fn build_flyout_svg(s: &FlyoutSnapshot, hovered: Option<FlyoutAction>) -> String
         bg_top = bg_top,
         bg_bot = bg_bot,
         border = border,
-        card_fill = card_fill,
-        card_border = card_border,
         text_pri = text_pri,
         text_sec = text_sec,
         ver = crate::updater::APP_VERSION,
         mode_bg = mode_bg,
         mode_fg = mode_fg,
         mode_label = mode_label,
-        pct_str = pct_str,
-        status_line = status_line,
-        sub_line = sub_line,
-        bar_fill_w = bar_fill_w,
         accent_a = accent_a,
         accent_b = accent_b,
-        hist_caption = hist_caption,
-        spark_svg = spark_svg,
-        toggles = toggles,
-        buttons = buttons,
+        body_svg = body_svg,
     )
 }
 
 fn hit_test(state: &FlyoutState, lparam: LPARAM) -> Option<FlyoutAction> {
     let px = (lparam & 0xFFFF) as i16 as f32 / state.scale.max(1.0);
     let py = ((lparam >> 16) & 0xFFFF) as i16 as f32 / state.scale.max(1.0);
-    HIT_ZONES
+    let zones: &[HitRect] = match &state.view {
+        FlyoutView::Main => &MAIN_HITS,
+        FlyoutView::Diagnostics { .. } => &SUB_HITS_TWO,
+        FlyoutView::Notice { url, .. } => {
+            if url.is_some() {
+                &SUB_HITS_URL
+            } else {
+                &SUB_HITS_BACK_ONLY
+            }
+        }
+    };
+    zones
         .iter()
         .find(|r| px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h)
         .map(|r| r.action)
@@ -646,7 +814,14 @@ unsafe extern "system" fn flyout_wnd_proc(
                             );
                         }
                         FlyoutAction::CheckUpdate => {
-                            ShowWindow(hwnd, SW_HIDE);
+                            state.view = FlyoutView::Notice {
+                                title: "Kiểm tra cập nhật".to_string(),
+                                lines: vec!["Đang kết nối GitHub...".to_string()],
+                                is_error: false,
+                                url: None,
+                            };
+                            state.hovered = None;
+                            render_flyout(state);
                             PostThreadMessageW(
                                 state.main_thread_id,
                                 crate::widget::WM_WIDGET_CHECK_UPDATE,
@@ -655,7 +830,14 @@ unsafe extern "system" fn flyout_wnd_proc(
                             );
                         }
                         FlyoutAction::Debug => {
-                            ShowWindow(hwnd, SW_HIDE);
+                            state.view = FlyoutView::Notice {
+                                title: "Chẩn đoán kết nối".to_string(),
+                                lines: vec!["Đang quét thiết bị HID...".to_string()],
+                                is_error: false,
+                                url: None,
+                            };
+                            state.hovered = None;
+                            render_flyout(state);
                             PostThreadMessageW(
                                 state.main_thread_id,
                                 crate::widget::WM_WIDGET_DEBUG,
@@ -671,6 +853,30 @@ unsafe extern "system" fn flyout_wnd_proc(
                                 0,
                                 0,
                             );
+                        }
+                        FlyoutAction::Back => {
+                            state.view = FlyoutView::Main;
+                            state.hovered = None;
+                            render_flyout(state);
+                        }
+                        FlyoutAction::CopyLog => {
+                            if let FlyoutView::Diagnostics { raw_log, copied, .. } = &mut state.view {
+                                *copied = copy_to_clipboard(raw_log);
+                                render_flyout(state);
+                            }
+                        }
+                        FlyoutAction::OpenUrl => {
+                            if let FlyoutView::Notice { url: Some(u), .. } = &state.view {
+                                let wide_u = to_wide(u);
+                                winapi::um::shellapi::ShellExecuteW(
+                                    null_mut(),
+                                    to_wide("open").as_ptr(),
+                                    wide_u.as_ptr(),
+                                    null_mut(),
+                                    null_mut(),
+                                    SW_SHOW,
+                                );
+                            }
                         }
                     }
                 }

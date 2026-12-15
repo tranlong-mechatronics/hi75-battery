@@ -279,6 +279,13 @@ impl TaskbarWidget {
             flyout::update_flyout_snapshot(state.flyout_hwnd, make_snapshot(state));
         }
     }
+
+    pub fn set_flyout_view(&self, view: flyout::FlyoutView) {
+        unsafe {
+            let state = &*self.state_ptr;
+            flyout::set_flyout_view(state.flyout_hwnd, view);
+        }
+    }
 }
 
 fn make_snapshot(state: &WidgetState) -> FlyoutSnapshot {
@@ -754,6 +761,7 @@ unsafe fn sync_position_and_visibility(state: &mut WidgetState, force: bool) {
     }
 }
 
+#[allow(dead_code)]
 unsafe fn show_context_menu(state: &mut WidgetState) {
     unsafe {
         let menu = CreatePopupMenu();
