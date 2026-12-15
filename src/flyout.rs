@@ -1,5 +1,5 @@
 use crate::hid::ConnectionKind;
-use crate::icon::{get_font_db, is_light_theme};
+use crate::icon::{get_font_db, get_theme_mode, is_light_theme, set_theme_mode, ThemeMode};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{Options, Tree};
 use std::mem::{size_of, zeroed};
@@ -24,10 +24,13 @@ use winapi::um::winuser::{
 };
 
 const FLYOUT_W: f32 = 316.0;
-const FLYOUT_H: f32 = 360.0;
+const FLYOUT_H: f32 = 404.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FlyoutAction {
+    ThemeAuto,
+    ThemeLight,
+    ThemeDark,
     ToggleKuromi,
     ToggleAutostart,
     Refresh,
@@ -75,27 +78,30 @@ struct HitRect {
     action: FlyoutAction,
 }
 
-const MAIN_HITS: [HitRect; 6] = [
-    HitRect { x: 16.0, y: 236.0, w: 138.0, h: 34.0, action: FlyoutAction::ToggleKuromi },
-    HitRect { x: 162.0, y: 236.0, w: 138.0, h: 34.0, action: FlyoutAction::ToggleAutostart },
-    HitRect { x: 16.0, y: 278.0, w: 138.0, h: 32.0, action: FlyoutAction::Refresh },
-    HitRect { x: 162.0, y: 278.0, w: 138.0, h: 32.0, action: FlyoutAction::CheckUpdate },
-    HitRect { x: 16.0, y: 316.0, w: 138.0, h: 32.0, action: FlyoutAction::Debug },
-    HitRect { x: 162.0, y: 316.0, w: 138.0, h: 32.0, action: FlyoutAction::Quit },
+const MAIN_HITS: [HitRect; 9] = [
+    HitRect { x: 108.0, y: 230.0, w: 64.0, h: 26.0, action: FlyoutAction::ThemeAuto },
+    HitRect { x: 172.0, y: 230.0, w: 64.0, h: 26.0, action: FlyoutAction::ThemeLight },
+    HitRect { x: 236.0, y: 230.0, w: 64.0, h: 26.0, action: FlyoutAction::ThemeDark },
+    HitRect { x: 16.0, y: 270.0, w: 138.0, h: 36.0, action: FlyoutAction::ToggleKuromi },
+    HitRect { x: 162.0, y: 270.0, w: 138.0, h: 36.0, action: FlyoutAction::ToggleAutostart },
+    HitRect { x: 16.0, y: 314.0, w: 138.0, h: 32.0, action: FlyoutAction::Refresh },
+    HitRect { x: 162.0, y: 314.0, w: 138.0, h: 32.0, action: FlyoutAction::CheckUpdate },
+    HitRect { x: 16.0, y: 354.0, w: 138.0, h: 32.0, action: FlyoutAction::Debug },
+    HitRect { x: 162.0, y: 354.0, w: 138.0, h: 32.0, action: FlyoutAction::Quit },
 ];
 
 const SUB_HITS_TWO: [HitRect; 2] = [
-    HitRect { x: 16.0, y: 316.0, w: 138.0, h: 32.0, action: FlyoutAction::Back },
-    HitRect { x: 162.0, y: 316.0, w: 138.0, h: 32.0, action: FlyoutAction::CopyLog },
+    HitRect { x: 16.0, y: 354.0, w: 138.0, h: 32.0, action: FlyoutAction::Back },
+    HitRect { x: 162.0, y: 354.0, w: 138.0, h: 32.0, action: FlyoutAction::CopyLog },
 ];
 
 const SUB_HITS_URL: [HitRect; 2] = [
-    HitRect { x: 16.0, y: 316.0, w: 138.0, h: 32.0, action: FlyoutAction::Back },
-    HitRect { x: 162.0, y: 316.0, w: 138.0, h: 32.0, action: FlyoutAction::OpenUrl },
+    HitRect { x: 16.0, y: 354.0, w: 138.0, h: 32.0, action: FlyoutAction::Back },
+    HitRect { x: 162.0, y: 354.0, w: 138.0, h: 32.0, action: FlyoutAction::OpenUrl },
 ];
 
 const SUB_HITS_BACK_ONLY: [HitRect; 1] = [
-    HitRect { x: 16.0, y: 316.0, w: 284.0, h: 32.0, action: FlyoutAction::Back },
+    HitRect { x: 16.0, y: 354.0, w: 284.0, h: 32.0, action: FlyoutAction::Back },
 ];
 
 struct FlyoutState {
@@ -396,78 +402,147 @@ fn build_flyout_svg(
     hovered: Option<FlyoutAction>,
 ) -> String {
     let light = is_light_theme();
-    let (bg_top, bg_bot, border, card_fill, card_border, text_pri, text_sec, btn_bg, btn_hover) =
-        if light {
-            (
-                "rgba(248,249,252,0.95)",
-                "rgba(238,241,247,0.95)",
-                "rgba(15,23,42,0.12)",
-                "rgba(255,255,255,0.86)",
-                "rgba(15,23,42,0.08)",
-                "#0F172A",
-                "#64748B",
-                "rgba(15,23,42,0.05)",
-                "rgba(15,23,42,0.10)",
-            )
-        } else {
-            (
-                "rgba(24,24,30,0.94)",
-                "rgba(16,16,21,0.96)",
-                "rgba(255,255,255,0.14)",
-                "rgba(255,255,255,0.055)",
-                "rgba(255,255,255,0.09)",
-                "#F8FAFC",
-                "#94A3B8",
-                "rgba(255,255,255,0.06)",
-                "rgba(255,255,255,0.13)",
-            )
-        };
+    let theme_mode = get_theme_mode();
 
-    let (mode_label, mode_bg, mode_fg) = match s.mode {
-        Some(ConnectionKind::Wireless) => ("2.4G Wireless", "rgba(34,197,94,0.18)", "#4ADE80"),
-        Some(ConnectionKind::Wired) => ("USB-C Dây", "rgba(56,189,248,0.18)", "#38BDF8"),
-        None => ("Chưa kết nối", "rgba(148,163,184,0.18)", "#94A3B8"),
+    // Zeron Design System tokens (from apps/zgx/ui/ds/themes/zeron-dark.json & zeron-light.json)
+    let (
+        bg_top,
+        bg_bot,
+        border,
+        card_fill,
+        card_border,
+        text_pri,
+        text_sec,
+        text_ter,
+        btn_bg,
+        btn_hover,
+        accent,
+        sw_track,
+        sw_on,
+        seg_track,
+        seg_thumb,
+        seg_ring,
+        well_bg,
+    ) = if light {
+        (
+            "rgba(252,252,253,0.96)", // surface.overlay
+            "rgba(243,243,245,0.96)", // glass.tint
+            "rgba(0,0,0,0.14)",       // border
+            "rgba(255,255,255,0.78)", // surface.raised
+            "rgba(0,0,0,0.09)",       // border.subtle
+            "#1b1b1d",                // text.primary
+            "rgba(27,27,29,0.64)",    // text.secondary
+            "rgba(27,27,29,0.45)",    // text.tertiary
+            "rgba(0,0,0,0.05)",       // zeron.secondary.bg
+            "rgba(0,0,0,0.08)",       // zeron.secondary.hover
+            "#7a55c4",                // accent
+            "rgba(0,0,0,0.09)",       // zeron.switch.track
+            "rgba(122,85,196,0.82)",  // zeron.switch.on
+            "rgba(0,0,0,0.05)",       // surface.sunken
+            "rgba(255,255,255,0.92)", // zeron.selected.bg
+            "rgba(0,0,0,0.14)",       // zeron.selected.ring
+            "rgba(0,0,0,0.07)",       // well
+        )
+    } else {
+        (
+            "rgba(27,27,30,0.94)",    // surface.overlay
+            "rgba(13,13,13,0.96)",    // glass.tint
+            "rgba(255,255,255,0.10)", // border
+            "rgba(255,255,255,0.06)", // surface.raised
+            "rgba(255,255,255,0.05)", // border.subtle
+            "#ededef",                // text.primary
+            "rgba(237,237,239,0.60)", // text.secondary
+            "rgba(237,237,239,0.42)", // text.tertiary
+            "rgba(255,255,255,0.08)", // zeron.secondary.bg
+            "rgba(255,255,255,0.12)", // zeron.secondary.hover
+            "#9277b0",                // accent
+            "rgba(255,255,255,0.14)", // zeron.switch.track
+            "rgba(146,119,176,0.78)", // zeron.switch.on
+            "rgba(255,255,255,0.04)", // surface.base
+            "rgba(255,255,255,0.12)", // zeron.selected.bg
+            "rgba(255,255,255,0.08)", // zeron.selected.ring
+            "rgba(255,255,255,0.09)", // well
+        )
+    };
+
+    // Zeron Badge tones (zeron.tone.{success|info|warning})
+    let (mode_label, mode_bg, mode_edge, mode_fg) = match (s.mode, light) {
+        (Some(ConnectionKind::Wireless), true) => (
+            "2.4G Wireless",
+            "rgba(16,185,129,0.10)",
+            "rgba(5,150,105,0.26)",
+            "#047857",
+        ),
+        (Some(ConnectionKind::Wireless), false) => (
+            "2.4G Wireless",
+            "rgba(52,211,153,0.14)",
+            "rgba(52,211,153,0.30)",
+            "#6ee7b7",
+        ),
+        (Some(ConnectionKind::Wired), true) => (
+            "USB-C Dây",
+            "rgba(59,130,246,0.10)",
+            "rgba(37,99,235,0.26)",
+            "#1d4ed8",
+        ),
+        (Some(ConnectionKind::Wired), false) => (
+            "USB-C Dây",
+            "rgba(96,165,250,0.14)",
+            "rgba(96,165,250,0.30)",
+            "#93c5fd",
+        ),
+        (None, true) => (
+            "Chưa kết nối",
+            "rgba(0,0,0,0.05)",
+            "rgba(0,0,0,0.12)",
+            "rgba(27,27,29,0.64)",
+        ),
+        (None, false) => (
+            "Chưa kết nối",
+            "rgba(255,255,255,0.06)",
+            "rgba(255,255,255,0.12)",
+            "rgba(237,237,239,0.60)",
+        ),
     };
 
     let (accent_a, accent_b) = if s.charging {
-        ("#C084FC", "#EC4899")
+        (accent, if light { "#5b43e8" } else { "#c084fc" })
     } else if let Some(p) = s.battery {
         if p <= 20 {
-            ("#FB7185", "#EF4444")
+            if light { ("#dc2626", "#ef4444") } else { ("#f87171", "#fb7185") }
         } else if p <= 50 {
-            ("#FBBF24", "#F59E0B")
+            if light { ("#d97706", "#f59e0b") } else { ("#facc15", "#fbbf24") }
         } else {
-            ("#34D399", "#10B981")
+            if light { ("#15803d", "#22c55e") } else { ("#34d399", "#10b981") }
         }
     } else {
-        ("#64748B", "#475569")
+        (text_ter, text_ter)
     };
 
     let render_btn = |hr: &HitRect, label: &str, danger: bool| -> String {
         let is_hov = hovered == Some(hr.action);
-        let bg = if is_hov && danger {
-            "rgba(239,68,68,0.22)"
-        } else if is_hov {
-            btn_hover
+        let (bg, stroke, fg) = if danger {
+            let b = if is_hov {
+                if light { "rgba(220,38,38,0.16)" } else { "rgba(248,113,113,0.22)" }
+            } else {
+                if light { "rgba(220,38,38,0.09)" } else { "rgba(248,113,113,0.13)" }
+            };
+            let s = if light { "rgba(220,38,38,0.24)" } else { "rgba(248,113,113,0.28)" };
+            let f = if light { "#dc2626" } else { "#fca5a5" };
+            (b, s, f)
         } else {
-            btn_bg
-        };
-        let fg = if danger && is_hov {
-            "#FCA5A5"
-        } else if danger {
-            "#F87171"
-        } else {
-            text_pri
+            let b = if is_hov { btn_hover } else { btn_bg };
+            (b, card_border, text_pri)
         };
         format!(
-            r##"<rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="10" fill="{bg}" stroke="{cb}" stroke-width="1" />
-               <text x="{cx:.1}" y="{cy:.1}" text-anchor="middle" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.8" font-weight="600" fill="{fg}">{label}</text>"##,
+            r##"<rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="8" fill="{bg}" stroke="{stroke}" stroke-width="1" />
+               <text x="{cx:.1}" y="{cy:.1}" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.5" font-weight="600" fill="{fg}">{label}</text>"##,
             x = hr.x,
             y = hr.y,
             w = hr.w,
             h = hr.h,
             bg = bg,
-            cb = card_border,
+            stroke = stroke,
             cx = hr.x + hr.w / 2.0,
             cy = hr.y + 20.0,
             fg = fg,
@@ -523,25 +598,67 @@ fn build_flyout_svg(
                 format!(
                     r##"<polyline points="{}" fill="none" stroke="{}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />"##,
                     pts.join(" "),
-                    accent_a
+                    accent
                 )
             } else {
-                r##"<line x1="28" y1="202" x2="288" y2="202" stroke="rgba(148,163,184,0.28)" stroke-width="1.2" stroke-dasharray="4 4" />"##.to_string()
+                format!(
+                    r##"<line x1="28" y1="202" x2="288" y2="202" stroke="{}" stroke-width="1.2" stroke-dasharray="4 4" />"##,
+                    card_border
+                )
             };
             let hist_caption = if s.history.is_empty() {
                 "Đang thu thập mẫu".to_string()
             } else {
                 format!("{} mẫu gần nhất", s.history.len())
             };
+
+            // Zeron Segmented Control (ds/segmented.luau: h=26, track radius.md=6, inset=2, thumb radius.sm=4)
+            let seg_idx = match theme_mode {
+                ThemeMode::Auto => 0,
+                ThemeMode::Light => 1,
+                ThemeMode::Dark => 2,
+            };
+            let thumb_x = 108.0 + 2.0 + (seg_idx as f32) * 64.0;
+            let seg_label = |idx: usize, action: FlyoutAction, text: &str| -> String {
+                let cx = 108.0 + (idx as f32) * 64.0 + 32.0;
+                let chosen = seg_idx == idx;
+                let is_hov = hovered == Some(action);
+                let col = if chosen || is_hov { text_pri } else { text_sec };
+                let wt = if chosen { "600" } else { "500" };
+                format!(
+                    r##"<text x="{cx:.1}" y="247" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11" font-weight="{wt}" fill="{col}">{text}</text>"##,
+                    cx = cx,
+                    wt = wt,
+                    col = col,
+                    text = xml_escape(text),
+                )
+            };
+            let theme_row = format!(
+                r##"<text x="18" y="247" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.5" font-weight="500" fill="{text_sec}">Giao diện</text>
+                <rect x="108" y="230" width="192" height="26" rx="6" fill="{seg_track}" stroke="{card_border}" stroke-width="1" />
+                <rect x="{thumb_x:.1}" y="232" width="60" height="22" rx="4" fill="{seg_thumb}" stroke="{seg_ring}" stroke-width="1" />
+                {s0}{s1}{s2}"##,
+                text_sec = text_sec,
+                seg_track = seg_track,
+                card_border = card_border,
+                thumb_x = thumb_x,
+                seg_thumb = seg_thumb,
+                seg_ring = seg_ring,
+                s0 = seg_label(0, FlyoutAction::ThemeAuto, "Tự động"),
+                s1 = seg_label(1, FlyoutAction::ThemeLight, "Sáng"),
+                s2 = seg_label(2, FlyoutAction::ThemeDark, "Tối"),
+            );
+
+            // Zeron Switch (ds/switch.luau: 40x24 track scaled compactly to 34x20 with 14px knob, 3px inset)
             let render_toggle = |hr: &HitRect, label: &str, on: bool| -> String {
                 let bg = if hovered == Some(hr.action) { btn_hover } else { btn_bg };
-                let sw_bg = if on { accent_a } else { "rgba(148,163,184,0.35)" };
-                let knob_x = if on { hr.x + hr.w - 20.0 } else { hr.x + hr.w - 32.0 };
+                let sw_bg = if on { sw_on } else { sw_track };
+                let knob_x = if on { hr.x + hr.w - 19.0 } else { hr.x + hr.w - 33.0 };
                 format!(
-                    r##"<rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="10" fill="{bg}" stroke="{cb}" stroke-width="1" />
-                       <text x="{tx:.1}" y="{ty:.1}" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.5" font-weight="500" fill="{tp}">{label}</text>
-                       <rect x="{sx:.1}" y="{sy:.1}" width="26" height="14" rx="7" fill="{sw_bg}" />
-                       <circle cx="{kx:.1}" cy="{ky:.1}" r="5" fill="#FFFFFF" />"##,
+                    r##"<rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="8" fill="{bg}" stroke="{cb}" stroke-width="1" />
+                       <text x="{tx:.1}" y="{ty:.1}" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.5" font-weight="500" fill="{tp}">{label}</text>
+                       <rect x="{sx:.1}" y="{sy:.1}" width="34" height="20" rx="10" fill="{sw_bg}" />
+                       <circle cx="{kx:.1}" cy="{ky:.1}" r="7" fill="#FFFFFF" />"##,
                     x = hr.x,
                     y = hr.y,
                     w = hr.w,
@@ -549,29 +666,30 @@ fn build_flyout_svg(
                     bg = bg,
                     cb = card_border,
                     tx = hr.x + 11.0,
-                    ty = hr.y + 21.0,
+                    ty = hr.y + 22.0,
                     tp = text_pri,
                     label = xml_escape(label),
-                    sx = hr.x + hr.w - 38.0,
-                    sy = hr.y + 10.0,
+                    sx = hr.x + hr.w - 43.0,
+                    sy = hr.y + 8.0,
                     sw_bg = sw_bg,
                     kx = knob_x,
-                    ky = hr.y + 17.0,
+                    ky = hr.y + 18.0,
                 )
             };
 
             format!(
                 r##"<rect x="16" y="60" width="284" height="94" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
-                <text x="28" y="102" font-family="Segoe UI Variable Display, Segoe UI, sans-serif" font-size="30" font-weight="700" fill="{text_pri}">{pct_str}</text>
-                <text x="108" y="88" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="12" font-weight="600" fill="{text_pri}">{status_line}</text>
-                <text x="108" y="106" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.8" fill="{text_sec}">{sub_line}</text>
-                <rect x="28" y="126" width="260" height="10" rx="5" fill="rgba(148,163,184,0.22)" />
-                <rect x="28" y="126" width="{bar_fill_w:.1}" height="10" rx="5" fill="url(#barGrad)" />
+                <text x="28" y="102" font-family="Geist, Segoe UI Variable Display, Segoe UI, sans-serif" font-size="30" font-weight="700" fill="{text_pri}">{pct_str}</text>
+                <text x="108" y="88" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="12" font-weight="600" fill="{text_pri}">{status_line}</text>
+                <text x="108" y="106" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.8" fill="{text_sec}">{sub_line}</text>
+                <rect x="28" y="126" width="260" height="8" rx="4" fill="{well_bg}" />
+                <rect x="28" y="126" width="{bar_fill_w:.1}" height="8" rx="4" fill="url(#barGrad)" />
 
-                <rect x="16" y="162" width="284" height="64" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
-                <text x="28" y="180" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11" font-weight="600" fill="{text_pri}">Lịch sử mức pin</text>
-                <text x="288" y="180" text-anchor="end" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.5" fill="{text_sec}">{hist_caption}</text>
+                <rect x="16" y="162" width="284" height="60" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
+                <text x="28" y="180" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11" font-weight="600" fill="{text_pri}">Lịch sử mức pin</text>
+                <text x="288" y="180" text-anchor="end" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.5" fill="{text_sec}">{hist_caption}</text>
                 {spark_svg}
+                {theme_row}
                 {t0}
                 {t1}
                 {b0}
@@ -582,27 +700,29 @@ fn build_flyout_svg(
                 card_border = card_border,
                 text_pri = text_pri,
                 text_sec = text_sec,
+                well_bg = well_bg,
                 pct_str = pct_str,
                 status_line = xml_escape(status_line),
                 sub_line = xml_escape(&sub_line),
                 bar_fill_w = bar_fill_w,
                 hist_caption = xml_escape(&hist_caption),
                 spark_svg = spark_svg,
-                t0 = render_toggle(&MAIN_HITS[0], "Hiện Kuromi", s.show_kuromi),
-                t1 = render_toggle(&MAIN_HITS[1], "Khởi động Win", s.autostart),
-                b0 = render_btn(&MAIN_HITS[2], "Làm mới", false),
-                b1 = render_btn(&MAIN_HITS[3], &format!("Cập nhật (v{})", crate::updater::APP_VERSION), false),
-                b2 = render_btn(&MAIN_HITS[4], "Chẩn đoán & Log", false),
-                b3 = render_btn(&MAIN_HITS[5], "Thoát", true),
+                theme_row = theme_row,
+                t0 = render_toggle(&MAIN_HITS[3], "Hiện Kuromi", s.show_kuromi),
+                t1 = render_toggle(&MAIN_HITS[4], "Khởi động", s.autostart),
+                b0 = render_btn(&MAIN_HITS[5], "Làm mới", false),
+                b1 = render_btn(&MAIN_HITS[6], &format!("Cập nhật (v{})", crate::updater::APP_VERSION), false),
+                b2 = render_btn(&MAIN_HITS[7], "Chẩn đoán & Log", false),
+                b3 = render_btn(&MAIN_HITS[8], "Thoát", true),
             )
         }
         FlyoutView::Diagnostics { lines, copied, .. } => {
             let mut rows = String::new();
-            for (idx, line) in lines.iter().take(13).enumerate() {
+            for (idx, line) in lines.iter().take(15).enumerate() {
                 let y = 96.0 + idx as f32 * 16.0;
                 let trimmed: String = line.chars().take(46).collect();
                 rows.push_str(&format!(
-                    r##"<text x="26" y="{y:.1}" font-family="Consolas, Segoe UI Variable Text, monospace" font-size="10" fill="{text_sec}">{txt}</text>"##,
+                    r##"<text x="26" y="{y:.1}" font-family="Geist Mono, Consolas, monospace" font-size="10" fill="{text_sec}">{txt}</text>"##,
                     y = y,
                     text_sec = text_sec,
                     txt = xml_escape(&trimmed),
@@ -610,8 +730,8 @@ fn build_flyout_svg(
             }
             let copy_lbl = if *copied { "Đã copy!" } else { "Copy Log" };
             format!(
-                r##"<rect x="16" y="60" width="284" height="248" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
-                <text x="26" y="79" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="12" font-weight="700" fill="{text_pri}">Chẩn đoán kết nối &amp; Log</text>
+                r##"<rect x="16" y="60" width="284" height="284" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
+                <text x="26" y="79" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="12" font-weight="700" fill="{text_pri}">Chẩn đoán kết nối &amp; Log</text>
                 {rows}
                 {b_back}
                 {b_copy}"##,
@@ -624,13 +744,17 @@ fn build_flyout_svg(
             )
         }
         FlyoutView::Notice { title, lines, is_error, url } => {
-            let title_col = if *is_error { "#F87171" } else { accent_a };
+            let title_col = if *is_error {
+                if light { "#dc2626" } else { "#f87171" }
+            } else {
+                accent
+            };
             let mut rows = String::new();
-            for (idx, line) in lines.iter().take(8).enumerate() {
+            for (idx, line) in lines.iter().take(10).enumerate() {
                 let y = 112.0 + idx as f32 * 20.0;
                 let trimmed: String = line.chars().take(44).collect();
                 rows.push_str(&format!(
-                    r##"<text x="28" y="{y:.1}" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.5" fill="{text_pri}">{txt}</text>"##,
+                    r##"<text x="28" y="{y:.1}" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.5" fill="{text_pri}">{txt}</text>"##,
                     y = y,
                     text_pri = text_pri,
                     txt = xml_escape(&trimmed),
@@ -646,8 +770,8 @@ fn build_flyout_svg(
                 render_btn(&SUB_HITS_BACK_ONLY[0], "Quay lại", false)
             };
             format!(
-                r##"<rect x="16" y="60" width="284" height="248" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
-                <text x="28" y="86" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="13" font-weight="700" fill="{title_col}">{title}</text>
+                r##"<rect x="16" y="60" width="284" height="284" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
+                <text x="28" y="86" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="13" font-weight="700" fill="{title_col}">{title}</text>
                 {rows}
                 {footer}"##,
                 card_fill = card_fill,
@@ -672,11 +796,12 @@ fn build_flyout_svg(
                     <stop offset="100%" stop-color="{accent_b}" />
                 </linearGradient>
             </defs>
-            <rect x="1" y="1" width="{cw}" height="{ch}" rx="18" fill="url(#glassBg)" stroke="{border}" stroke-width="1.2" />
-            <text x="18" y="31" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="14" font-weight="700" fill="{text_pri}">Leobog Hi75C Pro</text>
-            <text x="18" y="47" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11" fill="{text_sec}">Kuromi Edition · v{ver}</text>
-            <rect x="206" y="19" width="94" height="22" rx="11" fill="{mode_bg}" />
-            <text x="253" y="33.5" text-anchor="middle" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.8" font-weight="600" fill="{mode_fg}">{mode_label}</text>
+            <rect x="1" y="1" width="{cw}" height="{ch}" rx="12" fill="url(#glassBg)" stroke="{border}" stroke-width="1.1" />
+            <circle cx="22" cy="26" r="3.5" fill="{accent}" />
+            <text x="31" y="30" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="{text_pri}">Leobog Hi75C Pro</text>
+            <text x="18" y="46" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.8" fill="{text_sec}">Zeron Glass · v{ver}</text>
+            <rect x="206" y="19" width="94" height="22" rx="6" fill="{mode_bg}" stroke="{mode_edge}" stroke-width="1" />
+            <text x="253" y="33.5" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.5" font-weight="600" fill="{mode_fg}">{mode_label}</text>
             {body_svg}
         </svg>"##,
         w = FLYOUT_W,
@@ -686,10 +811,12 @@ fn build_flyout_svg(
         bg_top = bg_top,
         bg_bot = bg_bot,
         border = border,
+        accent = accent,
         text_pri = text_pri,
         text_sec = text_sec,
         ver = crate::updater::APP_VERSION,
         mode_bg = mode_bg,
+        mode_edge = mode_edge,
         mode_fg = mode_fg,
         mode_label = mode_label,
         accent_a = accent_a,
@@ -788,6 +915,18 @@ unsafe extern "system" fn flyout_wnd_proc(
             WM_LBUTTONUP => {
                 if let Some(action) = hit_test(state, lparam) {
                     match action {
+                        FlyoutAction::ThemeAuto => {
+                            set_theme_mode(ThemeMode::Auto);
+                            render_flyout(state);
+                        }
+                        FlyoutAction::ThemeLight => {
+                            set_theme_mode(ThemeMode::Light);
+                            render_flyout(state);
+                        }
+                        FlyoutAction::ThemeDark => {
+                            set_theme_mode(ThemeMode::Dark);
+                            render_flyout(state);
+                        }
                         FlyoutAction::ToggleKuromi => {
                             state.snapshot.show_kuromi = !state.snapshot.show_kuromi;
                             if let Some(ref mut cb) = state.on_toggle_kuromi {

@@ -1,8 +1,103 @@
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{fontdb, Options, Tree};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub const WIDGET_LOGICAL_HEIGHT: f32 = 32.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum ThemeMode {
+    Auto = 0,
+    Light = 1,
+    Dark = 2,
+}
+
+impl ThemeMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => ThemeMode::Light,
+            2 => ThemeMode::Dark,
+            _ => ThemeMode::Auto,
+        }
+    }
+}
+
+static THEME_MODE: AtomicU8 = AtomicU8::new(255);
+
+fn load_theme_mode_from_reg() -> ThemeMode {
+    let subkey: Vec<u16> = "Software\\LeobogHi75Battery\0".encode_utf16().collect();
+    let val_name: Vec<u16> = "ThemeMode\0".encode_utf16().collect();
+    let mut hkey: winapi::shared::minwindef::HKEY = std::ptr::null_mut();
+    unsafe {
+        if winapi::um::winreg::RegOpenKeyExW(
+            winapi::um::winreg::HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            winapi::um::winnt::KEY_READ,
+            &mut hkey,
+        ) == 0
+        {
+            let mut data: u32 = 0;
+            let mut data_size = std::mem::size_of::<u32>() as u32;
+            let res = winapi::um::winreg::RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut data as *mut u32 as _,
+                &mut data_size,
+            );
+            winapi::um::winreg::RegCloseKey(hkey);
+            if res == 0 {
+                return ThemeMode::from_u8(data as u8);
+            }
+        }
+    }
+    ThemeMode::Auto
+}
+
+pub fn get_theme_mode() -> ThemeMode {
+    let cached = THEME_MODE.load(Ordering::Relaxed);
+    if cached != 255 {
+        return ThemeMode::from_u8(cached);
+    }
+    let loaded = load_theme_mode_from_reg();
+    THEME_MODE.store(loaded as u8, Ordering::Relaxed);
+    loaded
+}
+
+pub fn set_theme_mode(mode: ThemeMode) {
+    THEME_MODE.store(mode as u8, Ordering::Relaxed);
+    let subkey: Vec<u16> = "Software\\LeobogHi75Battery\0".encode_utf16().collect();
+    let val_name: Vec<u16> = "ThemeMode\0".encode_utf16().collect();
+    let mut hkey: winapi::shared::minwindef::HKEY = std::ptr::null_mut();
+    unsafe {
+        if winapi::um::winreg::RegCreateKeyExW(
+            winapi::um::winreg::HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            winapi::um::winnt::KEY_WRITE,
+            std::ptr::null_mut(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            let data: u32 = mode as u32;
+            winapi::um::winreg::RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                winapi::um::winnt::REG_DWORD,
+                &data as *const u32 as *const u8,
+                std::mem::size_of::<u32>() as u32,
+            );
+            winapi::um::winreg::RegCloseKey(hkey);
+        }
+    }
+}
 
 static FONT_DB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
 
@@ -16,7 +111,7 @@ pub fn get_font_db() -> Arc<fontdb::Database> {
         .clone()
 }
 
-pub fn is_light_theme() -> bool {
+pub fn is_system_light_theme() -> bool {
     let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
         .encode_utf16()
         .collect();
@@ -49,6 +144,14 @@ pub fn is_light_theme() -> bool {
         }
     }
     true
+}
+
+pub fn is_light_theme() -> bool {
+    match get_theme_mode() {
+        ThemeMode::Auto => is_system_light_theme(),
+        ThemeMode::Light => true,
+        ThemeMode::Dark => false,
+    }
 }
 
 fn battery_fill_color(battery_opt: Option<u8>, is_charging: bool) -> &'static str {
