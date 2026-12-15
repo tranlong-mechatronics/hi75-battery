@@ -391,14 +391,18 @@ unsafe fn render_flyout(state: &mut FlyoutState) {
         );
         if state.refresh_fx_left > 0 {
             let progress = 1.0 - (state.refresh_fx_left as f32 / REFRESH_FX_FRAMES as f32);
-            crate::pixel_fx::render_refresh_dither_bgra(
-                &mut bgra,
+            let mut wave_out = bgra.clone();
+            crate::pixel_fx::render_full_frame_wave_bgra(
+                &bgra,
+                &mut wave_out,
                 width_px,
                 height_px,
                 scale,
                 progress,
-                is_light_theme(),
+                85.0,
+                330.0,
             );
+            bgra = wave_out;
         }
     } else if matches!(state.view, FlyoutView::Notice { .. }) {
         blit_kuromi_hero_bgra(&mut bgra, width_px, height_px, scale);

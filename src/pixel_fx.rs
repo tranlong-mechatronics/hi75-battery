@@ -1,9 +1,8 @@
-//! Ported from UX Pilot Labs `effect.js` (`Qa` 4x4 Bayer dither, `ln.spark`, `re` cubic ease-out)
-//! with pre-resized sprite caching for locked 60Hz (<1.5ms/frame) native BGRA compositing.
+//! 1:1 Native Rust port of UX Pilot Labs `effect.js` full-frame WebGL2 radial wave,
+//! pixel-grid landing (`uPitch`), chromatic aberration (`bulged`), and `ln.spark`
+//! with zero-copy cached sprites for 60Hz performance.
 
 use std::sync::{Mutex, OnceLock};
-
-const BAYER_4X4: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
 const SPARK_7X7: [&str; 7] = [
     "0001000",
@@ -19,6 +18,25 @@ const SPARK_7X7: [&str; 7] = [
 pub fn ease_out_cubic(t: f32) -> f32 {
     let c = t.clamp(0.0, 1.0);
     1.0 - (1.0 - c).powi(3)
+}
+
+#[inline]
+fn hash2(cx: f32, cy: f32) -> f32 {
+    let v = (cx * 12.9898 + cy * 78.233).sin() * 43758.5453;
+    v - v.floor()
+}
+
+#[inline]
+fn sample_bgra(src: &[u8], w: i32, h: i32, x: i32, y: i32) -> [f32; 4] {
+    let cx = x.clamp(0, w - 1);
+    let cy = y.clamp(0, h - 1);
+    let idx = ((cy * w + cx) * 4) as usize;
+    [
+        src[idx + 2] as f32 / 255.0,
+        src[idx + 1] as f32 / 255.0,
+        src[idx] as f32 / 255.0,
+        src[idx + 3] as f32 / 255.0,
+    ]
 }
 
 #[inline]
@@ -54,30 +72,45 @@ fn blend_pixel_bgra(
     canvas[idx + 3] = (sa + (da * inv_sa + 127) / 255).min(255) as u8;
 }
 
-fn get_resized_kuromi_bg(src: &image::RgbaImage, target_h: u32) -> image::RgbaImage {
-    static CACHE: OnceLock<Mutex<Option<(u32, image::RgbaImage)>>> = OnceLock::new();
-    let mutex = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = mutex.lock().unwrap();
-    if let Some((cached_h, ref img)) = *guard {
-        if cached_h == target_h {
-            return img.clone();
-        }
-    }
-    let target_w = ((src.width() as f32 / src.height().max(1) as f32) * target_h as f32)
-        .round()
-        .max(1.0) as u32;
-    let resized = image::imageops::resize(
-        src,
-        target_w,
-        target_h,
-        image::imageops::FilterType::Lanczos3,
-    );
-    *guard = Some((target_h, resized.clone()));
-    resized
+struct CachedSprite {
+    target_h: u32,
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
 }
 
-/// Composites `src` as a smooth 60Hz animated background watermark on the main flyout page,
-/// clipped inside the flyout's rounded bounds, with floating pixel-matrix sparkles (`ln.spark`).
+fn with_cached_kuromi<F: FnOnce(u32, u32, &[u8])>(src: &image::RgbaImage, target_h: u32, f: F) {
+    static CACHE: OnceLock<Mutex<Option<CachedSprite>>> = OnceLock::new();
+    let mutex = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = mutex.lock().unwrap();
+    let needs_rebuild = match *guard {
+        Some(ref c) => c.target_h != target_h,
+        None => true,
+    };
+    if needs_rebuild {
+        let target_w = ((src.width() as f32 / src.height().max(1) as f32) * target_h as f32)
+            .round()
+            .max(1.0) as u32;
+        let resized = image::imageops::resize(
+            src,
+            target_w,
+            target_h,
+            image::imageops::FilterType::Lanczos3,
+        );
+        *guard = Some(CachedSprite {
+            target_h,
+            w: resized.width(),
+            h: resized.height(),
+            rgba: resized.into_raw(),
+        });
+    }
+    if let Some(ref c) = *guard {
+        f(c.w, c.h, &c.rgba);
+    }
+}
+
+/// Composites `src` as a smooth 60Hz background watermark on the main flyout page,
+/// clipped inside the flyout's rounded bounds, with smooth 60Hz `ln.spark` twinkle.
 pub fn blit_kuromi_bg_bgra(
     canvas: &mut [u8],
     canvas_w: u32,
@@ -90,39 +123,50 @@ pub fn blit_kuromi_bg_bgra(
     light: bool,
 ) {
     let target_h = (196.0 * scale).round().max(1.0) as u32;
-    let resized = get_resized_kuromi_bg(src, target_h);
-    let target_w = resized.width();
-
-    // Smooth 60Hz sinusoidal float (~2.4s period)
-    let bob = ((tick as f32 * 0.042).sin() * 4.0 * scale).round() as i32;
-    let dst_x = ((flyout_w - 18.0) * scale).round() as i32 - target_w as i32;
-    let dst_y = ((flyout_h - 14.0) * scale).round() as i32 - target_h as i32 + bob;
-
     let min_x = (6.0 * scale).round() as i32;
     let max_x = ((flyout_w - 6.0) * scale).round() as i32;
     let min_y = (56.0 * scale).round() as i32;
     let max_y = ((flyout_h - 6.0) * scale).round() as i32;
 
-    let alpha_mul: u32 = if light { 38 } else { 44 };
+    // Smooth breathing opacity (12% -> 20% @ 60Hz, zero choppy 1px integer jitter)
+    let breath = ((tick as f32 * 0.045).sin() * 0.5 + 0.5);
+    let base_alpha: u32 = if light { 32 } else { 36 };
+    let alpha_mul: u32 = base_alpha + (breath * 18.0).round() as u32;
 
-    for sy in 0..target_h as i32 {
-        let cy = dst_y + sy;
-        if cy < min_y || cy >= max_y || cy >= canvas_h as i32 {
-            continue;
-        }
-        for sx in 0..target_w as i32 {
-            let cx = dst_x + sx;
-            if cx < min_x || cx >= max_x || cx >= canvas_w as i32 {
+    with_cached_kuromi(src, target_h, |target_w, target_h, rgba| {
+        let dst_x = ((flyout_w - 18.0) * scale).round() as i32 - target_w as i32;
+        let dst_y = ((flyout_h - 14.0) * scale).round() as i32 - target_h as i32;
+
+        for sy in 0..target_h as i32 {
+            let cy = dst_y + sy;
+            if cy < min_y || cy >= max_y || cy >= canvas_h as i32 {
                 continue;
             }
-            let p = resized.get_pixel(sx as u32, sy as u32);
-            let sa = (p[3] as u32 * alpha_mul) / 255;
-            if sa == 0 {
-                continue;
+            let row_off = sy as usize * target_w as usize * 4;
+            for sx in 0..target_w as i32 {
+                let cx = dst_x + sx;
+                if cx < min_x || cx >= max_x || cx >= canvas_w as i32 {
+                    continue;
+                }
+                let p_off = row_off + sx as usize * 4;
+                let sa = (rgba[p_off + 3] as u32 * alpha_mul) / 255;
+                if sa == 0 {
+                    continue;
+                }
+                blend_pixel_bgra(
+                    canvas,
+                    canvas_w,
+                    canvas_h,
+                    cx,
+                    cy,
+                    rgba[p_off],
+                    rgba[p_off + 1],
+                    rgba[p_off + 2],
+                    sa as u8,
+                );
             }
-            blend_pixel_bgra(canvas, canvas_w, canvas_h, cx, cy, p[0], p[1], p[2], sa as u8);
         }
-    }
+    });
 
     // Smooth 60Hz UX Pilot pixel-matrix sparkles (`ln.spark`) around Kuromi
     let spark_spots: [(f32, f32, f32); 3] = [
@@ -136,7 +180,7 @@ pub fn blit_kuromi_bg_bgra(
 
     for (ox, oy, phase) in spark_spots {
         let pulse = ((tick as f32 * 0.055 + phase).sin() * 0.5 + 0.5).powi(2);
-        let alpha = (pulse * 135.0).round() as u8;
+        let alpha = (pulse * 145.0).round() as u8;
         if alpha < 10 {
             continue;
         }
@@ -166,47 +210,151 @@ pub fn blit_kuromi_bg_bgra(
     }
 }
 
-/// Applies the authentic UX Pilot `effect.js` Bayer 4x4 ordered dither reveal (`Qa`)
-/// cleanly across the Hero card without drawing duplicate overlapping text.
-pub fn render_refresh_dither_bgra(
-    canvas: &mut [u8],
-    canvas_w: u32,
-    canvas_h: u32,
+/// 1:1 port of the full-frame GLSL shader in `effect.js` (`aheadOfFront` + `bulged` chromatic split
+/// + white-first pixel-grid landing + glint) applied across the ENTIRE flyout frame from `origin`.
+pub fn render_full_frame_wave_bgra(
+    src_bgra: &[u8],
+    dst_bgra: &mut [u8],
+    width_px: u32,
+    height_px: u32,
     scale: f32,
     progress: f32,
-    light: bool,
+    origin_x: f32,
+    origin_y: f32,
 ) {
-    let p = ease_out_cubic(progress);
-    let card_x = (18.0 * scale).round() as i32;
-    let card_y = (62.0 * scale).round() as i32;
-    let card_w = (280.0 * scale).round() as i32;
-    let card_h = (90.0 * scale).round() as i32;
+    let w = width_px as i32;
+    let h = height_px as i32;
+    let t = progress.clamp(0.0, 1.0);
 
-    let block = (3.0 * scale).round().max(2.0) as i32;
-    let (ar, ag, ab) = if light { (122, 85, 196) } else { (167, 139, 250) };
+    // Shader timing & wave parameters matching `effect.js`
+    let u_pitch = (3.0 * scale).round().max(2.0);
+    let pitch_i = u_pitch as i32;
+    let u_target_x = origin_x * scale;
+    let u_target_y = origin_y * scale;
+    let u_reach = 430.0 * scale;
+    let u_front = ease_out_cubic(t) * u_reach;
+    let u_push = (1.0 - t) * 14.0 * scale;
+    let u_swell = 14.0 * scale * (1.0 - t * 0.6);
+    let u_clock = t * 6.0;
+    let u_wave = 0.42;
+    let u_jitter = 0.08;
+    let u_fall = 0.28;
+    let u_since = t * 0.78;
 
-    // Clean Bayer 4x4 dither shimmer sweeping smoothly across the Hero card
-    let cols = card_w / block;
-    let rows = card_h / block;
-    for gy in 0..rows {
-        for gx in 0..cols {
-            let nx = gx as f32 / cols.max(1) as f32;
-            let dist = (nx - p * 1.15).abs();
-            if dist > 0.24 {
-                continue;
-            }
-            let band = 1.0 - dist / 0.24;
-            let threshold = (BAYER_4X4[((gx & 3) + 4 * (gy & 3)) as usize] as f32 + 0.5) / 16.0;
-            if band > threshold {
-                let a = (band * band * 95.0).round() as u8;
-                let px = card_x + gx * block;
-                let py = card_y + gy * block;
-                for dy in 0..block {
-                    for dx in 0..block {
-                        if px + dx < canvas_w as i32 && py + dy < canvas_h as i32 {
-                            blend_pixel_bgra(canvas, canvas_w, canvas_h, px + dx, py + dy, ar, ag, ab, a);
-                        }
+    let cols = (w + pitch_i - 1) / pitch_i;
+    let rows = (h + pitch_i - 1) / pitch_i;
+
+    for cy in 0..rows {
+        let y0 = cy * pitch_i;
+        let y1 = (y0 + pitch_i).min(h);
+        let mid_y = y0 as f32 + 0.5 * u_pitch;
+
+        for cx in 0..cols {
+            let x0 = cx * pitch_i;
+            let x1 = (x0 + pitch_i).min(w);
+            let mid_x = x0 as f32 + 0.5 * u_pitch;
+
+            let rel_x = mid_x - u_target_x;
+            let rel_y = mid_y - u_target_y;
+            let r = (rel_x * rel_x + rel_y * rel_y).sqrt().max(0.001);
+            let out_x = rel_x / r;
+            let out_y = rel_y / r;
+            let a = rel_y.atan2(rel_x);
+
+            // `aheadOfFront` from effect.js
+            let d = r - u_front
+                + u_swell * (0.6 * (2.0 * a + u_clock * 1.15).sin()
+                    + 0.4 * (3.0 * a - u_clock * 1.45 + 1.9).sin());
+            let b = d / if d > 0.0 { 26.0 * scale } else { 40.0 * scale };
+            let denom = (1.0 + b * b) * (1.0 + b * b);
+            let move_x = out_x * u_push / denom;
+            let move_y = out_y * u_push / denom;
+
+            // `reached`, `land`, `k`, `glint` from effect.js
+            let reached = 1.0 - (1.0 - (r / u_reach).clamp(0.0, 1.0)).powf(1.0 / 4.6);
+            let land = u_wave * reached + u_jitter * hash2(cx as f32, cy as f32);
+            let k = (u_since - land) / u_fall;
+
+            let part_x = move_x * 0.55;
+            let part_y = move_y * 0.55;
+            let has_split = (part_x * part_x + part_y * part_y) >= 0.15;
+
+            let k_ease = if k > 0.0 { ease_out_cubic(k) } else { 0.0 };
+            let glint = if k >= 1.0 {
+                (1.0 - (u_since - land - u_fall) / 0.22).max(0.0) * 0.38
+            } else {
+                0.0
+            };
+
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    let idx = ((py * w + px) * 4) as usize;
+                    let orig_a = src_bgra[idx + 3];
+                    if orig_a == 0 {
+                        continue;
                     }
+                    if k <= 0.0 {
+                        continue;
+                    }
+
+                    let sx = px as f32 - move_x;
+                    let sy = py as f32 - move_y;
+
+                    let (mut cr, mut cg, mut cb, ca) = if !has_split {
+                        let c = sample_bgra(src_bgra, w, h, sx.round() as i32, sy.round() as i32);
+                        (c[0], c[1], c[2], c[3])
+                    } else {
+                        let a_s = sample_bgra(
+                            src_bgra,
+                            w,
+                            h,
+                            (sx - part_x).round() as i32,
+                            (sy - part_y).round() as i32,
+                        );
+                        let b_s = sample_bgra(
+                            src_bgra,
+                            w,
+                            h,
+                            (sx - part_x / 3.0).round() as i32,
+                            (sy - part_y / 3.0).round() as i32,
+                        );
+                        let c_s = sample_bgra(
+                            src_bgra,
+                            w,
+                            h,
+                            (sx + part_x / 3.0).round() as i32,
+                            (sy + part_y / 3.0).round() as i32,
+                        );
+                        let d_s = sample_bgra(
+                            src_bgra,
+                            w,
+                            h,
+                            (sx + part_x).round() as i32,
+                            (sy + part_y).round() as i32,
+                        );
+                        let r_c = a_s[0] * 0.55 + b_s[0] * 0.35 + c_s[0] * 0.10;
+                        let g_c = a_s[1] * 0.05 + b_s[1] * 0.45 + c_s[1] * 0.45 + d_s[1] * 0.05;
+                        let b_c = b_s[2] * 0.10 + c_s[2] * 0.35 + d_s[2] * 0.55;
+                        let a_c = (a_s[3] + d_s[3]) * 0.2 + (b_s[3] + c_s[3]) * 0.3;
+                        (r_c, g_c, b_c, a_c)
+                    };
+
+                    // White-first landing + glint flash from `effect.js`
+                    cr = 1.0 + (cr - 1.0) * k_ease;
+                    cg = 1.0 + (cg - 1.0) * k_ease;
+                    cb = 1.0 + (cb - 1.0) * k_ease;
+                    if glint > 0.0 {
+                        cr += (1.0 - cr) * glint;
+                        cg += (1.0 - cg) * glint;
+                        cb += (1.0 - cb) * glint;
+                    }
+
+                    let alpha = (orig_a as f32 / 255.0).min(ca) * (0.45 + 0.55 * k.min(1.0));
+                    let a_u8 = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst_bgra[idx + 2] = (cr.clamp(0.0, 1.0) * a_u8 as f32).round() as u8;
+                    dst_bgra[idx + 1] = (cg.clamp(0.0, 1.0) * a_u8 as f32).round() as u8;
+                    dst_bgra[idx] = (cb.clamp(0.0, 1.0) * a_u8 as f32).round() as u8;
+                    dst_bgra[idx + 3] = a_u8;
                 }
             }
         }
