@@ -1,5 +1,6 @@
 use crate::hid::ConnectionKind;
 use crate::icon::{get_font_db, get_theme_mode, is_light_theme, set_theme_mode, ThemeMode};
+use crate::kuromi::{blit_kuromi_bgra, KuromiMood};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{Options, Tree};
 use std::mem::{size_of, zeroed};
@@ -13,15 +14,17 @@ use winapi::um::wingdi::{
 };
 use winapi::um::winuser::{
     CloseClipboard, CreateWindowExW, DefWindowProcW, EmptyClipboard, GetDC, GetDpiForWindow,
-    GetMonitorInfoW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, LoadCursorW,
+    GetMonitorInfoW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW,
     MonitorFromWindow, OpenClipboard, PostThreadMessageW, RegisterClassExW, ReleaseDC,
-    SetClipboardData, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SetClipboardData, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TrackMouseEvent, UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TME_LEAVE, TRACKMOUSEEVENT, ULW_ALPHA, VK_ESCAPE,
     WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_NCCREATE,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+
+const TIMER_ANIM_ID: usize = 2;
 
 const FLYOUT_W: f32 = 316.0;
 const FLYOUT_H: f32 = 404.0;
@@ -104,6 +107,61 @@ const SUB_HITS_BACK_ONLY: [HitRect; 1] = [
     HitRect { x: 16.0, y: 354.0, w: 284.0, h: 32.0, action: FlyoutAction::Back },
 ];
 
+#[derive(Clone, Copy)]
+struct SpringVal {
+    pos: f32,
+    vel: f32,
+    target: f32,
+}
+
+impl SpringVal {
+    fn new(v: f32) -> Self {
+        Self { pos: v, vel: 0.0, target: v }
+    }
+
+    fn step(&mut self, stiffness: f32, damping: f32, dt: f32) -> bool {
+        let disp = self.pos - self.target;
+        if disp.abs() < 0.002 && self.vel.abs() < 0.002 {
+            self.pos = self.target;
+            self.vel = 0.0;
+            return false;
+        }
+        let accel = -stiffness * disp - damping * self.vel;
+        self.vel += accel * dt;
+        self.pos += self.vel * dt;
+        true
+    }
+}
+
+struct AnimState {
+    seg_pos: SpringVal,
+    kuromi_pos: SpringVal,
+    autostart_pos: SpringVal,
+    bar_pct: SpringVal,
+    open_alpha: f32,
+    refresh_ticks: u16,
+    frame_tick: u32,
+}
+
+impl AnimState {
+    fn new(snap: &FlyoutSnapshot) -> Self {
+        let seg = match get_theme_mode() {
+            ThemeMode::Auto => 0.0,
+            ThemeMode::Light => 1.0,
+            ThemeMode::Dark => 2.0,
+        };
+        Self {
+            seg_pos: SpringVal::new(seg),
+            kuromi_pos: SpringVal::new(if snap.show_kuromi { 1.0 } else { 0.0 }),
+            autostart_pos: SpringVal::new(if snap.autostart { 1.0 } else { 0.0 }),
+            bar_pct: SpringVal::new(snap.battery.unwrap_or(0) as f32),
+            open_alpha: 1.0,
+            refresh_ticks: 0,
+            frame_tick: 0,
+        }
+    }
+}
+
 struct FlyoutState {
     hwnd: HWND,
     main_thread_id: u32,
@@ -115,6 +173,7 @@ struct FlyoutState {
     scale: f32,
     width_px: i32,
     height_px: i32,
+    anim: AnimState,
     on_toggle_kuromi: Option<Box<dyn FnMut()>>,
 }
 
@@ -186,6 +245,7 @@ pub fn create_flyout(
         };
         RegisterClassExW(&wc);
 
+        let anim = AnimState::new(&snapshot);
         let state = Box::new(FlyoutState {
             hwnd: null_mut(),
             main_thread_id,
@@ -197,6 +257,7 @@ pub fn create_flyout(
             scale: 1.0,
             width_px: FLYOUT_W as i32,
             height_px: FLYOUT_H as i32,
+            anim,
             on_toggle_kuromi: Some(on_toggle_kuromi),
         });
         let state_ptr = Box::into_raw(state);
@@ -235,6 +296,9 @@ pub unsafe fn update_flyout_snapshot(flyout_hwnd: HWND, snapshot: FlyoutSnapshot
         }
         let state = &mut *ptr;
         state.snapshot = snapshot;
+        state.anim.kuromi_pos.target = if state.snapshot.show_kuromi { 1.0 } else { 0.0 };
+        state.anim.autostart_pos.target = if state.snapshot.autostart { 1.0 } else { 0.0 };
+        state.anim.bar_pct.target = state.snapshot.battery.unwrap_or(0) as f32;
         if IsWindowVisible(flyout_hwnd) != 0 && matches!(state.view, FlyoutView::Main) {
             render_flyout(state);
         }
@@ -274,9 +338,21 @@ pub unsafe fn toggle_flyout(flyout_hwnd: HWND, widget_hwnd: HWND, snapshot: Flyo
         state.hovered = None;
 
         if IsWindowVisible(flyout_hwnd) != 0 {
+            KillTimer(flyout_hwnd, TIMER_ANIM_ID);
             ShowWindow(flyout_hwnd, SW_HIDE);
             return;
         }
+
+        state.anim.seg_pos.target = match get_theme_mode() {
+            ThemeMode::Auto => 0.0,
+            ThemeMode::Light => 1.0,
+            ThemeMode::Dark => 2.0,
+        };
+        state.anim.kuromi_pos.target = if state.snapshot.show_kuromi { 1.0 } else { 0.0 };
+        state.anim.autostart_pos.target = if state.snapshot.autostart { 1.0 } else { 0.0 };
+        state.anim.bar_pct = SpringVal::new(state.snapshot.battery.unwrap_or(0) as f32);
+        state.anim.open_alpha = 0.08;
+        SetTimer(flyout_hwnd, TIMER_ANIM_ID, 16, None);
 
         let dpi = GetDpiForWindow(widget_hwnd);
         let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
@@ -324,7 +400,7 @@ unsafe fn render_flyout(state: &FlyoutState) {
     let scale = state.scale.max(1.0);
     let width_px = state.width_px.max(1) as u32;
     let height_px = state.height_px.max(1) as u32;
-    let svg = build_flyout_svg(&state.snapshot, &state.view, state.hovered);
+    let svg = build_flyout_svg(&state.snapshot, &state.view, state.hovered, &state.anim);
 
     let mut opt = Options::default();
     opt.fontdb = get_font_db();
@@ -348,6 +424,30 @@ unsafe fn render_flyout(state: &FlyoutState) {
         bgra.push(px.green());
         bgra.push(px.red());
         bgra.push(px.alpha());
+    }
+
+    if let FlyoutView::Notice { title, is_error, .. } = &state.view {
+        let mood = if *is_error {
+            KuromiMood::LowBattery
+        } else if title.contains("Kiểm tra") || title.contains("Chẩn đoán") {
+            KuromiMood::Love
+        } else {
+            KuromiMood::Happy
+        };
+        let sprite_px = (74.0 * scale).round() as u32;
+        let dst_x = ((FLYOUT_W / 2.0 - 37.0) * scale).round() as i32;
+        let dst_y = (80.0 * scale).round() as i32;
+        let frame_idx = (state.anim.frame_tick / 14) as usize;
+        blit_kuromi_bgra(
+            &mut bgra,
+            width_px,
+            height_px,
+            dst_x,
+            dst_y,
+            sprite_px,
+            mood,
+            frame_idx,
+        );
     }
 
     unsafe {
@@ -374,7 +474,7 @@ unsafe fn render_flyout(state: &FlyoutState) {
             let mut blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: (state.anim.open_alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
                 AlphaFormat: AC_SRC_ALPHA,
             };
             UpdateLayeredWindow(
@@ -400,6 +500,7 @@ fn build_flyout_svg(
     s: &FlyoutSnapshot,
     view: &FlyoutView,
     hovered: Option<FlyoutAction>,
+    anim: &AnimState,
 ) -> String {
     let light = is_light_theme();
     let theme_mode = get_theme_mode();
@@ -579,7 +680,7 @@ fn build_flyout_svg(
                 }
             };
             let bar_fill_w = match s.battery {
-                Some(p) => (260.0 * (p.min(100) as f32 / 100.0)).max(8.0),
+                Some(_) => (260.0 * (anim.bar_pct.pos.clamp(0.0, 100.0) / 100.0)).max(8.0),
                 None => 0.0,
             };
             let spark_svg = if s.history.len() >= 2 {
@@ -612,13 +713,13 @@ fn build_flyout_svg(
                 format!("{} mẫu gần nhất", s.history.len())
             };
 
-            // Zeron Segmented Control (ds/segmented.luau: h=26, track radius.md=6, inset=2, thumb radius.sm=4)
+            // Zeron Segmented Control with Spring physics (ds/segmented.luau: h=26, track radius.md=6, inset=2, thumb radius.sm=4)
             let seg_idx = match theme_mode {
                 ThemeMode::Auto => 0,
                 ThemeMode::Light => 1,
                 ThemeMode::Dark => 2,
             };
-            let thumb_x = 108.0 + 2.0 + (seg_idx as f32) * 64.0;
+            let thumb_x = 108.0 + 2.0 + anim.seg_pos.pos.clamp(0.0, 2.0) * 64.0;
             let seg_label = |idx: usize, action: FlyoutAction, text: &str| -> String {
                 let cx = 108.0 + (idx as f32) * 64.0 + 32.0;
                 let chosen = seg_idx == idx;
@@ -649,11 +750,12 @@ fn build_flyout_svg(
                 s2 = seg_label(2, FlyoutAction::ThemeDark, "Tối"),
             );
 
-            // Zeron Switch (ds/switch.luau: 40x24 track scaled compactly to 34x20 with 14px knob, 3px inset)
-            let render_toggle = |hr: &HitRect, label: &str, on: bool| -> String {
+            // Zeron Switch with Spring physics (ds/switch.luau: 34x20 track, 14px knob, 3px inset)
+            let render_toggle = |hr: &HitRect, label: &str, on: bool, pos: f32| -> String {
                 let bg = if hovered == Some(hr.action) { btn_hover } else { btn_bg };
                 let sw_bg = if on { sw_on } else { sw_track };
-                let knob_x = if on { hr.x + hr.w - 19.0 } else { hr.x + hr.w - 33.0 };
+                let t = pos.clamp(0.0, 1.0);
+                let knob_x = (hr.x + hr.w - 33.0) + t * 14.0;
                 format!(
                     r##"<rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="8" fill="{bg}" stroke="{cb}" stroke-width="1" />
                        <text x="{tx:.1}" y="{ty:.1}" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.5" font-weight="500" fill="{tp}">{label}</text>
@@ -675,6 +777,23 @@ fn build_flyout_svg(
                     kx = knob_x,
                     ky = hr.y + 18.0,
                 )
+            };
+
+            let refresh_label = if anim.refresh_ticks > 15 {
+                "Đang làm mới..."
+            } else if anim.refresh_ticks > 0 {
+                "Đã làm mới ✓"
+            } else {
+                "Làm mới"
+            };
+            let refresh_spinner = if anim.refresh_ticks > 15 {
+                let angle = ((45 - anim.refresh_ticks) as f32 * 24.0) % 360.0;
+                format!(
+                    r##"<g transform="translate(34, 330) rotate({:.1})"><circle cx="0" cy="0" r="5" fill="none" stroke="{}" stroke-width="1.6" stroke-dasharray="18 14" stroke-linecap="round" /></g>"##,
+                    angle, accent
+                )
+            } else {
+                String::new()
             };
 
             format!(
@@ -708,9 +827,9 @@ fn build_flyout_svg(
                 hist_caption = xml_escape(&hist_caption),
                 spark_svg = spark_svg,
                 theme_row = theme_row,
-                t0 = render_toggle(&MAIN_HITS[3], "Hiện Kuromi", s.show_kuromi),
-                t1 = render_toggle(&MAIN_HITS[4], "Khởi động", s.autostart),
-                b0 = render_btn(&MAIN_HITS[5], "Làm mới", false),
+                t0 = render_toggle(&MAIN_HITS[3], "Hiện Kuromi", s.show_kuromi, anim.kuromi_pos.pos),
+                t1 = render_toggle(&MAIN_HITS[4], "Khởi động", s.autostart, anim.autostart_pos.pos),
+                b0 = format!("{}{}", render_btn(&MAIN_HITS[5], refresh_label, false), refresh_spinner),
                 b1 = render_btn(&MAIN_HITS[6], &format!("Cập nhật (v{})", crate::updater::APP_VERSION), false),
                 b2 = render_btn(&MAIN_HITS[7], "Chẩn đoán & Log", false),
                 b3 = render_btn(&MAIN_HITS[8], "Thoát", true),
@@ -744,19 +863,35 @@ fn build_flyout_svg(
             )
         }
         FlyoutView::Notice { title, lines, is_error, url } => {
-            let title_col = if *is_error {
-                if light { "#dc2626" } else { "#f87171" }
+            let (title_col, halo_fill, halo_edge) = if *is_error {
+                if light {
+                    ("#dc2626", "rgba(220,38,38,0.08)", "rgba(220,38,38,0.22)")
+                } else {
+                    ("#f87171", "rgba(248,113,113,0.12)", "rgba(248,113,113,0.26)")
+                }
+            } else if light {
+                (accent, "rgba(122,85,196,0.09)", "rgba(122,85,196,0.22)")
             } else {
-                accent
+                (accent, "rgba(146,119,176,0.14)", "rgba(146,119,176,0.28)")
+            };
+            let is_loading = title.contains("Kiểm tra") || title.contains("Chẩn đoán");
+            let halo_spinner = if is_loading {
+                let angle = (anim.frame_tick as f32 * 8.0) % 360.0;
+                format!(
+                    r##"<g transform="translate(158, 117) rotate({:.1})"><circle cx="0" cy="0" r="46" fill="none" stroke="{}" stroke-width="2" stroke-dasharray="38 250" stroke-linecap="round" /></g>"##,
+                    angle, accent
+                )
+            } else {
+                String::new()
             };
             let mut rows = String::new();
-            for (idx, line) in lines.iter().take(10).enumerate() {
-                let y = 112.0 + idx as f32 * 20.0;
-                let trimmed: String = line.chars().take(44).collect();
+            for (idx, line) in lines.iter().take(4).enumerate() {
+                let y = 212.0 + idx as f32 * 18.0;
+                let trimmed: String = line.chars().take(42).collect();
                 rows.push_str(&format!(
-                    r##"<text x="28" y="{y:.1}" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.5" fill="{text_pri}">{txt}</text>"##,
+                    r##"<text x="158" y="{y:.1}" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="11.8" fill="{text_sec}">{txt}</text>"##,
                     y = y,
-                    text_pri = text_pri,
+                    text_sec = text_sec,
                     txt = xml_escape(&trimmed),
                 ));
             }
@@ -771,14 +906,26 @@ fn build_flyout_svg(
             };
             format!(
                 r##"<rect x="16" y="60" width="284" height="284" rx="12" fill="{card_fill}" stroke="{card_border}" stroke-width="1" />
-                <text x="28" y="86" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="13" font-weight="700" fill="{title_col}">{title}</text>
+                <circle cx="158" cy="117" r="42" fill="{halo_fill}" stroke="{halo_edge}" stroke-width="1" />
+                {halo_spinner}
+                <text x="158" y="186" text-anchor="middle" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="14.5" font-weight="700" fill="{title_col}">{title}</text>
                 {rows}
+                <rect x="28" y="294" width="260" height="38" rx="8" fill="{well_bg}" stroke="{card_border}" stroke-width="1" />
+                <text x="40" y="317" font-family="Geist, Segoe UI Variable Text, Segoe UI, sans-serif" font-size="10.8" fill="{text_sec}">Phiên bản: v{ver}</text>
+                <text x="276" y="317" text-anchor="end" font-family="Geist Mono, Consolas, monospace" font-size="10.5" fill="{text_ter}">GitHub Releases</text>
                 {footer}"##,
                 card_fill = card_fill,
                 card_border = card_border,
+                halo_fill = halo_fill,
+                halo_edge = halo_edge,
+                halo_spinner = halo_spinner,
                 title_col = title_col,
                 title = xml_escape(title),
                 rows = rows,
+                well_bg = well_bg,
+                text_sec = text_sec,
+                text_ter = text_ter,
+                ver = crate::updater::APP_VERSION,
                 footer = footer,
             )
         }
@@ -867,6 +1014,7 @@ unsafe extern "system" fn flyout_wnd_proc(
         match msg {
             WM_ACTIVATE => {
                 if (wparam & 0xFFFF) as u32 == WA_INACTIVE as u32 {
+                    KillTimer(hwnd, TIMER_ANIM_ID);
                     ShowWindow(hwnd, SW_HIDE);
                     SetWindowPos(
                         state.widget_hwnd,
@@ -882,7 +1030,42 @@ unsafe extern "system" fn flyout_wnd_proc(
             }
             WM_KEYDOWN => {
                 if wparam as i32 == VK_ESCAPE {
+                    KillTimer(hwnd, TIMER_ANIM_ID);
                     ShowWindow(hwnd, SW_HIDE);
+                }
+                0
+            }
+            WM_TIMER => {
+                if wparam == TIMER_ANIM_ID && IsWindowVisible(hwnd) != 0 {
+                    state.anim.frame_tick = state.anim.frame_tick.wrapping_add(1);
+                    let mut dirty = false;
+                    if state.anim.open_alpha < 1.0 {
+                        state.anim.open_alpha = (state.anim.open_alpha + 0.14).min(1.0);
+                        dirty = true;
+                    }
+                    // Zeron spring constants: stiffness = 420, damping = 30, dt = 0.016s
+                    if state.anim.seg_pos.step(420.0, 30.0, 0.016) {
+                        dirty = true;
+                    }
+                    if state.anim.kuromi_pos.step(420.0, 30.0, 0.016) {
+                        dirty = true;
+                    }
+                    if state.anim.autostart_pos.step(420.0, 30.0, 0.016) {
+                        dirty = true;
+                    }
+                    if state.anim.bar_pct.step(260.0, 26.0, 0.016) {
+                        dirty = true;
+                    }
+                    if state.anim.refresh_ticks > 0 {
+                        state.anim.refresh_ticks -= 1;
+                        dirty = true;
+                    }
+                    if matches!(state.view, FlyoutView::Notice { .. }) {
+                        dirty = true;
+                    }
+                    if dirty {
+                        render_flyout(state);
+                    }
                 }
                 0
             }
@@ -917,18 +1100,22 @@ unsafe extern "system" fn flyout_wnd_proc(
                     match action {
                         FlyoutAction::ThemeAuto => {
                             set_theme_mode(ThemeMode::Auto);
+                            state.anim.seg_pos.target = 0.0;
                             render_flyout(state);
                         }
                         FlyoutAction::ThemeLight => {
                             set_theme_mode(ThemeMode::Light);
+                            state.anim.seg_pos.target = 1.0;
                             render_flyout(state);
                         }
                         FlyoutAction::ThemeDark => {
                             set_theme_mode(ThemeMode::Dark);
+                            state.anim.seg_pos.target = 2.0;
                             render_flyout(state);
                         }
                         FlyoutAction::ToggleKuromi => {
                             state.snapshot.show_kuromi = !state.snapshot.show_kuromi;
+                            state.anim.kuromi_pos.target = if state.snapshot.show_kuromi { 1.0 } else { 0.0 };
                             if let Some(ref mut cb) = state.on_toggle_kuromi {
                                 cb();
                             }
@@ -936,6 +1123,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                         }
                         FlyoutAction::ToggleAutostart => {
                             state.snapshot.autostart = !state.snapshot.autostart;
+                            state.anim.autostart_pos.target = if state.snapshot.autostart { 1.0 } else { 0.0 };
                             PostThreadMessageW(
                                 state.main_thread_id,
                                 crate::widget::WM_WIDGET_TOGGLE_AUTOSTART,
@@ -945,6 +1133,8 @@ unsafe extern "system" fn flyout_wnd_proc(
                             render_flyout(state);
                         }
                         FlyoutAction::Refresh => {
+                            state.anim.refresh_ticks = 45;
+                            render_flyout(state);
                             PostThreadMessageW(
                                 state.main_thread_id,
                                 crate::widget::WM_WIDGET_REFRESH,
