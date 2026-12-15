@@ -196,10 +196,21 @@ impl KeyboardReader {
                                 handle,
                                 event: null_mut(),
                             };
-                            // Verify this collection actually responds to GET_INFO (0x82)
-                            if reader.wired_read(0x82, 0x01, 6).is_some() {
+                            // Verify this collection actually responds to GET_INFO (0x82), retrying briefly if just plugged in
+                            let mut ok_82 = false;
+                            for attempt in 0..3 {
+                                if reader.wired_read(0x82, 0x01, 6).is_some() {
+                                    ok_82 = true;
+                                    break;
+                                }
+                                if attempt < 2 {
+                                    sleep(Duration::from_millis(40));
+                                }
+                            }
+                            if ok_82 {
                                 return Some(reader);
                             }
+                            crate::log("HID: Wired 258A:010C open OK (len=520) but 0x82 failed");
                         } else {
                             unsafe { CloseHandle(handle); }
                         }
@@ -343,7 +354,12 @@ impl KeyboardReader {
     pub fn query_battery(&self) -> Option<BatteryReading> {
         match self.kind {
             ConnectionKind::Wired => {
-                let d = self.wired_read(0x87, 0x02, 2)?;
+                let d = self
+                    .wired_read(0x87, 0x02, 2)
+                    .or_else(|| {
+                        sleep(Duration::from_millis(30));
+                        self.wired_read(0x87, 0x02, 2)
+                    })?;
                 let pct = d[0];
                 let flags = d[1];
                 let charging = (flags & 0x10) != 0;
@@ -353,6 +369,12 @@ impl KeyboardReader {
                 } else {
                     None
                 };
+                if percentage.is_none() && !charging {
+                    crate::log(&format!(
+                        "HID: Wired 0x87 returned pct={}, flags=0x{:02X}",
+                        pct, flags
+                    ));
+                }
                 Some(BatteryReading {
                     percentage,
                     charging,
@@ -416,4 +438,68 @@ fn calculate_checksum(buf: &[u8]) -> u8 {
         sum = sum.wrapping_add(b as u32);
     }
     (sum & 0xFF) as u8
+}
+
+/// Runs a quick live scan of Leobog/Royuan HID interfaces and returns a concise diagnostic summary.
+pub fn diagnose_hid_summary() -> String {
+    let mut out = String::new();
+    let Ok(api) = hidapi::HidApi::new() else {
+        return "Lỗi: Không khởi tạo được HidApi".to_string();
+    };
+
+    let mut wired_devs = 0u32;
+    let mut wireless_devs = 0u32;
+    let mut other_matches = Vec::new();
+
+    for dev in api.device_list() {
+        let vid = dev.vendor_id();
+        let pid = dev.product_id();
+        let up = dev.usage_page();
+        let u = dev.usage();
+        if vid == 0x258A && pid == 0x010C && up == 0xFF00 && u == 0x0001 {
+            wired_devs += 1;
+        } else if vid == 0x3554 && pid == 0xFA09 && up == 0xFF02 && u == 0x0002 {
+            wireless_devs += 1;
+        } else if (vid == 0x258A || vid == 0x3554) && up >= 0xFF00 {
+            other_matches.push(format!("{:04X}:{:04X} (UP={:04X}, U={:04X})", vid, pid, up, u));
+        }
+    }
+
+    out.push_str(&format!(
+        "USB Dây (258A:010C FF00:0001): {} thiết bị\n",
+        wired_devs
+    ));
+    out.push_str(&format!(
+        "2.4G Dongle (3554:FA09 FF02:0002): {} thiết bị\n",
+        wireless_devs
+    ));
+    if !other_matches.is_empty() {
+        other_matches.dedup();
+        out.push_str(&format!("HID khác cùng hãng: {}\n", other_matches.join(", ")));
+    }
+
+    if let Some(reader) = KeyboardReader::open() {
+        let mode_str = match reader.kind() {
+            ConnectionKind::Wired => "USB Dây",
+            ConnectionKind::Wireless => "2.4G Wireless",
+        };
+        match reader.query_battery() {
+            Some(r) => {
+                out.push_str(&format!(
+                    "Đọc trực tiếp ({}): {:?}%, charging={}\n",
+                    mode_str, r.percentage, r.charging
+                ));
+            }
+            None => {
+                out.push_str(&format!(
+                    "Đọc trực tiếp ({}): Thất bại (không có phản hồi)\n",
+                    mode_str
+                ));
+            }
+        }
+    } else {
+        out.push_str("KeyboardReader::open(): Không tìm thấy thiết bị phù hợp\n");
+    }
+
+    out
 }

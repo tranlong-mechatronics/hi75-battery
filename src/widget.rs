@@ -35,6 +35,7 @@ pub const WM_WIDGET_REFRESH: u32 = WM_APP + 20;
 pub const WM_WIDGET_TOGGLE_AUTOSTART: u32 = WM_APP + 21;
 pub const WM_WIDGET_QUIT: u32 = WM_APP + 22;
 pub const WM_WIDGET_CHECK_UPDATE: u32 = WM_APP + 23;
+pub const WM_WIDGET_DEBUG: u32 = WM_APP + 24;
 
 const TIMER_SYNC_ID: usize = 1;
 const CMD_REFRESH: usize = 1001;
@@ -42,6 +43,7 @@ const CMD_AUTOSTART: usize = 1002;
 const CMD_QUIT: usize = 1003;
 const CMD_TOGGLE_KUROMI: usize = 1004;
 const CMD_CHECK_UPDATE: usize = 1005;
+const CMD_DEBUG: usize = 1006;
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -704,6 +706,7 @@ unsafe fn show_context_menu(state: &mut WidgetState) {
             "Kiểm tra cập nhật (v{})",
             crate::updater::APP_VERSION
         ));
+        let debug_txt = to_wide("Kiểm tra kết nối & Log");
         let quit_txt = to_wide("Thoát (Exit)");
 
         AppendMenuW(menu, MF_STRING, CMD_REFRESH, refresh_txt.as_ptr());
@@ -719,6 +722,7 @@ unsafe fn show_context_menu(state: &mut WidgetState) {
             MF_STRING | MF_UNCHECKED
         };
         AppendMenuW(menu, auto_flags, CMD_AUTOSTART, autostart_txt.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_DEBUG, debug_txt.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATE, update_txt.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
         AppendMenuW(menu, MF_STRING, CMD_QUIT, quit_txt.as_ptr());
@@ -764,6 +768,9 @@ unsafe fn show_context_menu(state: &mut WidgetState) {
             }
             CMD_AUTOSTART => {
                 PostThreadMessageW(state.main_thread_id, WM_WIDGET_TOGGLE_AUTOSTART, 0, 0);
+            }
+            CMD_DEBUG => {
+                PostThreadMessageW(state.main_thread_id, WM_WIDGET_DEBUG, 0, 0);
             }
             CMD_CHECK_UPDATE => {
                 PostThreadMessageW(state.main_thread_id, WM_WIDGET_CHECK_UPDATE, 0, 0);

@@ -9,12 +9,13 @@ mod widget;
 use auto_launch::AutoLaunch;
 use hid::{ConnectionKind, KeyboardReader};
 use icon::create_battery_icon;
+use std::collections::VecDeque;
 use std::env;
 use std::mem::zeroed;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 use tray_icon::{
@@ -22,7 +23,7 @@ use tray_icon::{
     Icon, TrayIconBuilder,
 };
 use widget::{
-    TaskbarWidget, WM_WIDGET_CHECK_UPDATE, WM_WIDGET_QUIT, WM_WIDGET_REFRESH,
+    TaskbarWidget, WM_WIDGET_CHECK_UPDATE, WM_WIDGET_DEBUG, WM_WIDGET_QUIT, WM_WIDGET_REFRESH,
     WM_WIDGET_TOGGLE_AUTOSTART,
 };
 use winapi::um::winuser::{
@@ -42,7 +43,23 @@ unsafe extern "system" {
     ) -> *mut winapi::ctypes::c_void;
 }
 
-fn log(msg: &str) {
+static LOG_BUF: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+
+pub fn log(msg: &str) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let line = format!("[{}] {}", ts, msg);
+
+    let buf = LOG_BUF.get_or_init(|| Mutex::new(VecDeque::with_capacity(64)));
+    if let Ok(mut guard) = buf.lock() {
+        if guard.len() >= 60 {
+            guard.pop_front();
+        }
+        guard.push_back(line.clone());
+    }
+
     if env::var_os("HI75_DEBUG").is_none() {
         return;
     }
@@ -54,14 +71,58 @@ fn log(msg: &str) {
         .append(true)
         .open(log_path)
     {
-        let _ = writeln!(
-            f,
-            "[{}] {}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            msg
+        let _ = writeln!(f, "{}", line);
+    }
+}
+
+fn recent_logs(max_lines: usize) -> String {
+    let Some(buf) = LOG_BUF.get() else {
+        return "(Chưa có log)".to_string();
+    };
+    let Ok(guard) = buf.lock() else {
+        return "(Lỗi đọc log)".to_string();
+    };
+    let start = guard.len().saturating_sub(max_lines);
+    guard.iter().skip(start).cloned().collect::<Vec<_>>().join("\n")
+}
+
+fn show_debug_report() {
+    use winapi::um::winuser::{MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_TOPMOST};
+    let hid_summary = hid::diagnose_hid_summary();
+    let logs_tail = recent_logs(10);
+    let logs_full = recent_logs(60);
+
+    let mut log_file_note = String::new();
+    if let Ok(exe) = env::current_exe() {
+        let log_path = exe.with_file_name("debug.log");
+        let content = format!(
+            "=== Leobog Hi75C Pro v{} Diagnostics ===\n{}\n--- Recent Logs ---\n{}\n",
+            updater::APP_VERSION,
+            hid_summary,
+            logs_full
+        );
+        if std::fs::write(&log_path, &content).is_ok() {
+            log_file_note = format!("\nĐã lưu log tại:\n{}", log_path.display());
+        }
+    }
+
+    let report = format!(
+        "Phiên bản: v{}\n\n{}\n--- Log gần nhất ---\n{}{}",
+        updater::APP_VERSION,
+        hid_summary,
+        logs_tail,
+        log_file_note
+    );
+    let wide_msg: Vec<u16> = report.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_title: Vec<u16> = "Chẩn đoán kết nối — Leobog Hi75C Pro\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide_msg.as_ptr(),
+            wide_title.as_ptr(),
+            MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
         );
     }
 }
@@ -398,6 +459,9 @@ fn main() {
                                 PostThreadMessageW(main_thread_id, WM_WIDGET_QUIT, 0, 0);
                             }
                         });
+                    }
+                    WM_WIDGET_DEBUG => {
+                        thread::spawn(show_debug_report);
                     }
                     WM_WIDGET_QUIT => {
                         log("User clicked Quit from widget, posting WM_QUIT");
