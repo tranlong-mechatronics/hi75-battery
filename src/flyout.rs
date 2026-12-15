@@ -121,6 +121,10 @@ struct FlyoutState {
     height_px: i32,
     bg_tick: u32,
     refresh_fx_left: u16,
+    cached_svg: String,
+    cached_bgra: Vec<u8>,
+    cached_w: u32,
+    cached_h: u32,
     on_toggle_kuromi: Option<Box<dyn FnMut()>>,
 }
 
@@ -205,6 +209,10 @@ pub fn create_flyout(
             height_px: FLYOUT_H as i32,
             bg_tick: 0,
             refresh_fx_left: 0,
+            cached_svg: String::new(),
+            cached_bgra: Vec::new(),
+            cached_w: 0,
+            cached_h: 0,
             on_toggle_kuromi: Some(on_toggle_kuromi),
         });
         let state_ptr = Box::into_raw(state);
@@ -287,7 +295,7 @@ pub unsafe fn toggle_flyout(flyout_hwnd: HWND, widget_hwnd: HWND, snapshot: Flyo
             ShowWindow(flyout_hwnd, SW_HIDE);
             return;
         }
-        SetTimer(flyout_hwnd, TIMER_BG_ID, 180, None);
+        SetTimer(flyout_hwnd, TIMER_BG_ID, 16, None);
 
         let dpi = GetDpiForWindow(widget_hwnd);
         let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
@@ -331,35 +339,43 @@ pub unsafe fn toggle_flyout(flyout_hwnd: HWND, widget_hwnd: HWND, snapshot: Flyo
     }
 }
 
-unsafe fn render_flyout(state: &FlyoutState) {
+unsafe fn render_flyout(state: &mut FlyoutState) {
     let scale = state.scale.max(1.0);
     let width_px = state.width_px.max(1) as u32;
     let height_px = state.height_px.max(1) as u32;
     let svg = build_flyout_svg(&state.snapshot, &state.view, state.hovered);
 
-    let mut opt = Options::default();
-    opt.fontdb = get_font_db();
-    opt.font_family = "Segoe UI Variable Text".to_string();
+    if state.cached_svg != svg || state.cached_w != width_px || state.cached_h != height_px {
+        let mut opt = Options::default();
+        opt.fontdb = get_font_db();
+        opt.font_family = "Segoe UI Variable Text".to_string();
 
-    let tree = match Tree::from_str(&svg, &opt) {
-        Ok(t) => t,
-        Err(e) => {
-            crate::log(&format!("Flyout: SVG parse error: {:?}", e));
+        let tree = match Tree::from_str(&svg, &opt) {
+            Ok(t) => t,
+            Err(e) => {
+                crate::log(&format!("Flyout: SVG parse error: {:?}", e));
+                return;
+            }
+        };
+        let Some(mut pixmap) = Pixmap::new(width_px, height_px) else {
             return;
-        }
-    };
-    let Some(mut pixmap) = Pixmap::new(width_px, height_px) else {
-        return;
-    };
-    resvg::render(&tree, Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+        };
+        resvg::render(&tree, Transform::from_scale(scale, scale), &mut pixmap.as_mut());
 
-    let mut bgra = Vec::with_capacity((width_px * height_px * 4) as usize);
-    for px in pixmap.pixels() {
-        bgra.push(px.blue());
-        bgra.push(px.green());
-        bgra.push(px.red());
-        bgra.push(px.alpha());
+        let mut base = Vec::with_capacity((width_px * height_px * 4) as usize);
+        for px in pixmap.pixels() {
+            base.push(px.blue());
+            base.push(px.green());
+            base.push(px.red());
+            base.push(px.alpha());
+        }
+        state.cached_svg = svg;
+        state.cached_bgra = base;
+        state.cached_w = width_px;
+        state.cached_h = height_px;
     }
+
+    let mut bgra = state.cached_bgra.clone();
 
     if matches!(state.view, FlyoutView::Main) {
         crate::pixel_fx::blit_kuromi_bg_bgra(
@@ -381,7 +397,6 @@ unsafe fn render_flyout(state: &FlyoutState) {
                 height_px,
                 scale,
                 progress,
-                state.snapshot.battery,
                 is_light_theme(),
             );
         }
@@ -1080,7 +1095,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                         }
                         FlyoutAction::Refresh => {
                             state.refresh_fx_left = REFRESH_FX_FRAMES;
-                            SetTimer(hwnd, TIMER_FX_ID, 20, None);
+                            SetTimer(hwnd, TIMER_FX_ID, 16, None);
                             render_flyout(state);
                             PostThreadMessageW(
                                 state.main_thread_id,
