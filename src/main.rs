@@ -4,6 +4,7 @@ mod flyout;
 mod hid;
 mod icon;
 mod kuromi;
+mod pixel_fx;
 mod updater;
 mod widget;
 

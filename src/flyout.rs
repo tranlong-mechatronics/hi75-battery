@@ -13,15 +13,19 @@ use winapi::um::wingdi::{
 };
 use winapi::um::winuser::{
     CloseClipboard, CreateWindowExW, DefWindowProcW, EmptyClipboard, GetDC, GetDpiForWindow,
-    GetMonitorInfoW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, LoadCursorW,
+    GetMonitorInfoW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW,
     MonitorFromWindow, OpenClipboard, PostThreadMessageW, RegisterClassExW, ReleaseDC,
-    SetClipboardData, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SetClipboardData, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TrackMouseEvent, UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TME_LEAVE, TRACKMOUSEEVENT, ULW_ALPHA, VK_ESCAPE,
     WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_NCCREATE,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+
+const TIMER_BG_ID: usize = 2;
+const TIMER_FX_ID: usize = 3;
+const REFRESH_FX_FRAMES: u16 = 26;
 
 const FLYOUT_W: f32 = 316.0;
 const FLYOUT_H: f32 = 404.0;
@@ -115,6 +119,8 @@ struct FlyoutState {
     scale: f32,
     width_px: i32,
     height_px: i32,
+    bg_tick: u32,
+    refresh_fx_left: u16,
     on_toggle_kuromi: Option<Box<dyn FnMut()>>,
 }
 
@@ -197,6 +203,8 @@ pub fn create_flyout(
             scale: 1.0,
             width_px: FLYOUT_W as i32,
             height_px: FLYOUT_H as i32,
+            bg_tick: 0,
+            refresh_fx_left: 0,
             on_toggle_kuromi: Some(on_toggle_kuromi),
         });
         let state_ptr = Box::into_raw(state);
@@ -274,9 +282,12 @@ pub unsafe fn toggle_flyout(flyout_hwnd: HWND, widget_hwnd: HWND, snapshot: Flyo
         state.hovered = None;
 
         if IsWindowVisible(flyout_hwnd) != 0 {
+            KillTimer(flyout_hwnd, TIMER_BG_ID);
+            KillTimer(flyout_hwnd, TIMER_FX_ID);
             ShowWindow(flyout_hwnd, SW_HIDE);
             return;
         }
+        SetTimer(flyout_hwnd, TIMER_BG_ID, 180, None);
 
         let dpi = GetDpiForWindow(widget_hwnd);
         let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
@@ -350,7 +361,31 @@ unsafe fn render_flyout(state: &FlyoutState) {
         bgra.push(px.alpha());
     }
 
-    if matches!(state.view, FlyoutView::Notice { .. }) {
+    if matches!(state.view, FlyoutView::Main) {
+        crate::pixel_fx::blit_kuromi_bg_bgra(
+            &mut bgra,
+            width_px,
+            height_px,
+            get_kuromi_hero(),
+            FLYOUT_W,
+            FLYOUT_H,
+            scale,
+            state.bg_tick,
+            is_light_theme(),
+        );
+        if state.refresh_fx_left > 0 {
+            let progress = 1.0 - (state.refresh_fx_left as f32 / REFRESH_FX_FRAMES as f32);
+            crate::pixel_fx::render_refresh_dither_bgra(
+                &mut bgra,
+                width_px,
+                height_px,
+                scale,
+                progress,
+                state.snapshot.battery,
+                is_light_theme(),
+            );
+        }
+    } else if matches!(state.view, FlyoutView::Notice { .. }) {
         blit_kuromi_hero_bgra(&mut bgra, width_px, height_px, scale);
     }
 
@@ -945,6 +980,8 @@ unsafe extern "system" fn flyout_wnd_proc(
         match msg {
             WM_ACTIVATE => {
                 if (wparam & 0xFFFF) as u32 == WA_INACTIVE as u32 {
+                    KillTimer(hwnd, TIMER_BG_ID);
+                    KillTimer(hwnd, TIMER_FX_ID);
                     ShowWindow(hwnd, SW_HIDE);
                     SetWindowPos(
                         state.widget_hwnd,
@@ -960,7 +997,26 @@ unsafe extern "system" fn flyout_wnd_proc(
             }
             WM_KEYDOWN => {
                 if wparam as i32 == VK_ESCAPE {
+                    KillTimer(hwnd, TIMER_BG_ID);
+                    KillTimer(hwnd, TIMER_FX_ID);
                     ShowWindow(hwnd, SW_HIDE);
+                }
+                0
+            }
+            WM_TIMER => {
+                if IsWindowVisible(hwnd) != 0 {
+                    if wparam == TIMER_BG_ID && matches!(state.view, FlyoutView::Main) {
+                        state.bg_tick = state.bg_tick.wrapping_add(1);
+                        render_flyout(state);
+                    } else if wparam == TIMER_FX_ID {
+                        if state.refresh_fx_left > 0 {
+                            state.refresh_fx_left -= 1;
+                            render_flyout(state);
+                        }
+                        if state.refresh_fx_left == 0 {
+                            KillTimer(hwnd, TIMER_FX_ID);
+                        }
+                    }
                 }
                 0
             }
@@ -1023,6 +1079,9 @@ unsafe extern "system" fn flyout_wnd_proc(
                             render_flyout(state);
                         }
                         FlyoutAction::Refresh => {
+                            state.refresh_fx_left = REFRESH_FX_FRAMES;
+                            SetTimer(hwnd, TIMER_FX_ID, 20, None);
+                            render_flyout(state);
                             PostThreadMessageW(
                                 state.main_thread_id,
                                 crate::widget::WM_WIDGET_REFRESH,
