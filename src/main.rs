@@ -179,11 +179,18 @@ fn ensure_installed_and_autostart() -> bool {
     if explicit_install || (!is_dev_target && !already_in_install_dir) {
         let _ = std::fs::create_dir_all(&install_dir);
 
-        // Tự động tắt bản cũ đang chạy (nếu có) và đổi tên file cũ sang .old để luôn ghi đè thành công 100%
+        // Tự động tắt bản cũ đang chạy (loại trừ chính PID hiện tại để không tự kill mình khi file tải về trùng tên)
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let pid_filter = format!("PID ne {}", std::process::id());
         let _ = std::process::Command::new("taskkill.exe")
-            .args(["/F", "/IM", "Leobog-Hi75C-Pro-Battery.exe"])
+            .args([
+                "/F",
+                "/IM",
+                "Leobog-Hi75C-Pro-Battery.exe",
+                "/FI",
+                &pid_filter,
+            ])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
         std::thread::sleep(Duration::from_millis(250));
