@@ -219,10 +219,10 @@ impl KeyboardReader {
             }
         }
 
-        // 2. Fallback to 2.4 GHz wireless dongle (VID_3554 & PID_FA09, 20-byte report 0x13)
+        // 2. Fallback to 2.4 GHz wireless dongle (VID_3554 & PID_FA09 / FA07, 20-byte report 0x13)
         let target = api.device_list().find(|d| {
             d.vendor_id() == 0x3554
-                && d.product_id() == 0xFA09
+                && matches!(d.product_id(), 0xFA09 | 0xFA07)
                 && d.usage_page() == 0xFF02
                 && d.usage() == 0x0002
         })?;
@@ -458,7 +458,7 @@ pub fn diagnose_hid_summary() -> String {
         let u = dev.usage();
         if vid == 0x258A && pid == 0x010C && up == 0xFF00 && u == 0x0001 {
             wired_devs += 1;
-        } else if vid == 0x3554 && pid == 0xFA09 && up == 0xFF02 && u == 0x0002 {
+        } else if vid == 0x3554 && matches!(pid, 0xFA09 | 0xFA07) && up == 0xFF02 && u == 0x0002 {
             wireless_devs += 1;
         } else if (vid == 0x258A || vid == 0x3554) && up >= 0xFF00 {
             other_matches.push(format!("{:04X}:{:04X} (UP={:04X}, U={:04X})", vid, pid, up, u));
@@ -470,7 +470,7 @@ pub fn diagnose_hid_summary() -> String {
         wired_devs
     ));
     out.push_str(&format!(
-        "2.4G Dongle (3554:FA09 FF02:0002): {} thiết bị\n",
+        "2.4G Dongle (3554:FA09/FA07 FF02:0002): {} thiết bị\n",
         wireless_devs
     ));
     if !other_matches.is_empty() {
