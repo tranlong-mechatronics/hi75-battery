@@ -3,11 +3,22 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_API_LATEST: &str =
     "https://api.github.com/repos/tranlong-mechatronics/hi75-battery/releases/latest";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+static IS_CHECKING: AtomicBool = AtomicBool::new(false);
+
+struct CheckGuard;
+impl Drop for CheckGuard {
+    fn drop(&mut self) {
+        IS_CHECKING.store(false, Ordering::SeqCst);
+    }
+}
 
 fn parse_semver(v: &str) -> (u32, u32, u32) {
     let clean = v.trim().trim_start_matches('v').trim_start_matches('V');
@@ -42,7 +53,18 @@ pub fn cleanup_old_binary() {
 /// If found, downloads the new `.exe`, swaps the running binary, spawns the new process,
 /// and returns `true` so the caller can exit cleanly.
 pub fn check_and_apply_update(manual: bool) -> bool {
+    if IS_CHECKING.swap(true, Ordering::SeqCst) {
+        if manual {
+            show_info_box("Đang kiểm tra hoặc tải bản cập nhật, vui lòng đợi...");
+        }
+        return false;
+    }
+    let _guard = CheckGuard;
+
     let Ok(current_exe) = env::current_exe() else {
+        if manual {
+            show_error_box("Không xác định được đường dẫn file chạy hiện tại.");
+        }
         return false;
     };
 
@@ -57,7 +79,7 @@ pub fn check_and_apply_update(manual: bool) -> bool {
         .args([
             "-sL",
             "--max-time",
-            "12",
+            "20",
             "-H",
             "Accept: application/vnd.github+json",
             "-H",
@@ -67,15 +89,24 @@ pub fn check_and_apply_update(manual: bool) -> bool {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
+        if manual {
+            show_error_box("Không gọi được curl.exe để kiểm tra cập nhật.");
+        }
         return false;
     };
 
     if !output.status.success() {
+        if manual {
+            show_error_box("Không thể kết nối GitHub để kiểm tra cập nhật. Vui lòng kiểm tra mạng rồi thử lại.");
+        }
         return false;
     }
 
     let body = String::from_utf8_lossy(&output.stdout);
     let Some(remote_tag) = extract_json_string(&body, "tag_name") else {
+        if manual {
+            show_error_box("Không đọc được thông tin phiên bản mới từ GitHub.");
+        }
         return false;
     };
 
@@ -91,6 +122,12 @@ pub fn check_and_apply_update(manual: bool) -> bool {
 
     // Find browser_download_url ending with .exe
     let Some(download_url) = extract_exe_download_url(&body) else {
+        if manual {
+            show_error_box(&format!(
+                "Phát hiện bản mới {} nhưng chưa có file .exe đính kèm trên GitHub.",
+                remote_tag
+            ));
+        }
         return false;
     };
 
@@ -106,7 +143,7 @@ pub fn check_and_apply_update(manual: bool) -> bool {
         .args([
             "-sL",
             "--max-time",
-            "60",
+            "180",
             "-H",
             "User-Agent: LeobogHi75BatteryUpdater",
             "-o",
@@ -118,6 +155,12 @@ pub fn check_and_apply_update(manual: bool) -> bool {
 
     if !matches!(dl, Ok(s) if s.success()) {
         let _ = fs::remove_file(&new_exe);
+        if manual {
+            show_error_box(&format!(
+                "Tải bản cập nhật {} bị lỗi hoặc quá thời gian.\nBạn có thể tải trực tiếp tại:\n{}",
+                remote_tag, download_url
+            ));
+        }
         return false;
     }
 
@@ -131,19 +174,51 @@ pub fn check_and_apply_update(manual: bool) -> bool {
 
     if !valid_pe {
         let _ = fs::remove_file(&new_exe);
+        if manual {
+            show_error_box("File cập nhật tải về không hợp lệ. Vui lòng thử lại sau.");
+        }
         return false;
     }
 
     // Windows allows renaming a currently running .exe to .exe.old, then moving .exe.new into place!
+    // Retry briefly in case Windows Defender is scanning the newly written .exe.new file.
     let _ = fs::remove_file(&old_exe);
-    if fs::rename(&current_exe, &old_exe).is_err() {
+    let mut renamed_old = false;
+    for _ in 0..5 {
+        if fs::rename(&current_exe, &old_exe).is_ok() {
+            renamed_old = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    if !renamed_old {
         let _ = fs::remove_file(&new_exe);
+        if manual {
+            show_error_box(&format!(
+                "Không thể thay thế file tự động (thiếu quyền ghi hoặc file đang bị khóa).\nBạn hãy tải bản {} trực tiếp tại:\n{}",
+                remote_tag, download_url
+            ));
+        }
         return false;
     }
 
-    if fs::rename(&new_exe, &current_exe).is_err() {
-        // Rollback if moving new_exe failed
+    let mut renamed_new = false;
+    for _ in 0..5 {
+        if fs::rename(&new_exe, &current_exe).is_ok() {
+            renamed_new = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    if !renamed_new {
         let _ = fs::rename(&old_exe, &current_exe);
+        let _ = fs::remove_file(&new_exe);
+        if manual {
+            show_error_box(&format!(
+                "Không thể hoàn tất ghi đè file mới (file có thể đang bị phần mềm diệt virus giữ).\nBạn hãy tải bản {} trực tiếp tại:\n{}",
+                remote_tag, download_url
+            ));
+        }
         return false;
     }
 
@@ -192,18 +267,33 @@ fn extract_exe_download_url(json: &str) -> Option<String> {
 }
 
 fn show_info_box(msg: &str) {
+    show_message_box(msg, false);
+}
+
+fn show_error_box(msg: &str) {
+    show_message_box(msg, true);
+}
+
+fn show_message_box(msg: &str, is_error: bool) {
     use std::ptr::null_mut;
-    use winapi::um::winuser::{MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_TOPMOST};
+    use winapi::um::winuser::{
+        MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_TOPMOST,
+    };
     let wide_msg: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
     let wide_title: Vec<u16> = "Leobog Hi75C Pro — Kuromi Edition\0"
         .encode_utf16()
         .collect();
+    let icon = if is_error {
+        MB_ICONERROR
+    } else {
+        MB_ICONINFORMATION
+    };
     unsafe {
         MessageBoxW(
             null_mut(),
             wide_msg.as_ptr(),
             wide_title.as_ptr(),
-            MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+            MB_OK | icon | MB_TOPMOST,
         );
     }
 }
